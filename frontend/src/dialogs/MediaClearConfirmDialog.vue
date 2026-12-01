@@ -11,9 +11,14 @@ const {
 </script>
 
 <template>
-  <v-dialog v-model="mediaClearConfirmDialog" max-width="520">
+  <v-dialog v-model="mediaClearConfirmDialog" max-width="520" scrollable>
     <v-card
-      :title="pendingMediaClearMode === 'media_file' ? '再次确认删除媒体文件' : '再次确认清空记录'"
+      class="mp-dialog-card"
+      :title="
+        pendingMediaClearMode === 'media_file'
+          ? '再次确认删除媒体文件'
+          : '再次确认清空记录'
+      "
     >
       <v-card-text>
         <v-alert
@@ -31,7 +36,11 @@ const {
       </v-card-text>
       <v-card-actions>
         <v-spacer />
-        <v-btn variant="text" :disabled="mediaClearing" @click="closeMediaClearConfirm">
+        <v-btn
+          variant="text"
+          :disabled="mediaClearing"
+          @click="closeMediaClearConfirm"
+        >
           取消
         </v-btn>
         <v-btn
@@ -39,10 +48,17 @@ const {
           :disabled="mediaClearing"
           :loading="mediaClearing"
           @click="confirmClearMedia"
+          variant="flat"
         >
-          {{ pendingMediaClearMode === 'media_file' ? '确认删除媒体文件' : '确认清空记录' }}
+          {{
+            pendingMediaClearMode === 'media_file'
+              ? '确认删除媒体文件'
+              : '确认清空记录'
+          }}
         </v-btn>
       </v-card-actions>
     </v-card>
   </v-dialog>
 </template>
+
+<style scoped src="../styles/management-dialog.css"></style>

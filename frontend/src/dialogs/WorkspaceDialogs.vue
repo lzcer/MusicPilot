@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { defineAsyncComponent } from 'vue'
 import { useWorkspace } from '../workspace'
+import SystemTasksDialog from './SystemTasksDialog.vue'
 const DirectoryMonitorDialog = defineAsyncComponent(() => import('./DirectoryMonitorDialog.vue'))
 const SearchDialog = defineAsyncComponent(() => import('./SearchDialog.vue'))
 const NoMetadataDialog = defineAsyncComponent(() => import('./NoMetadataDialog.vue'))
@@ -27,7 +28,6 @@ const DatabaseImportStartDialog = defineAsyncComponent(
 const DatabaseImportFileDialog = defineAsyncComponent(
   () => import('./DatabaseImportFileDialog.vue')
 )
-const SystemTasksDialog = defineAsyncComponent(() => import('./SystemTasksDialog.vue'))
 const DownloadItemsDialog = defineAsyncComponent(() => import('./DownloadItemsDialog.vue'))
 const DownloadDeleteDialog = defineAsyncComponent(() => import('./DownloadDeleteDialog.vue'))
 const MediaDeleteDialog = defineAsyncComponent(() => import('./MediaDeleteDialog.vue'))

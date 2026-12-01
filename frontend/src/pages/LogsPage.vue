@@ -19,8 +19,19 @@ const {
 </script>
 
 <template>
-  <section class="page-stack">
-    <v-card>
+  <section class="page-stack logs-page">
+    <header class="logs-heading">
+      <div class="logs-heading-title">
+        <h1>日志</h1>
+        <v-chip
+          size="small"
+          :color="logPaused ? 'warning' : 'success'"
+          variant="tonal"
+          >{{ logPaused ? '已暂停' : '实时更新' }}</v-chip
+        >
+      </div>
+    </header>
+    <v-card class="logs-panel">
       <v-card-text class="log-toolbar">
         <v-select
           v-model="logLevel"
@@ -44,11 +55,13 @@ const {
         <v-text-field
           v-model="logQuery"
           label="搜索日志"
+          class="log-search"
           prepend-inner-icon="mdi-magnify"
           hide-details
         />
         <v-btn
           :prepend-icon="logPaused ? 'mdi-play' : 'mdi-pause'"
+          color="primary"
           variant="tonal"
           @click="logPaused = !logPaused"
         >
@@ -57,23 +70,33 @@ const {
         <v-btn
           prepend-icon="mdi-refresh"
           :loading="logsLoading"
+          color="primary"
           variant="tonal"
           @click="refreshData(loadLogs)"
         >
           刷新
         </v-btn>
       </v-card-text>
-      <div class="log-list">
-        <div v-if="!filteredLogs.length" class="empty-cell">暂无日志</div>
+      <div class="log-list" role="region" aria-label="日志内容" tabindex="0">
+        <div v-if="!filteredLogs.length" class="logs-empty">
+          <v-icon
+            icon="mdi-text-box-search-outline"
+            size="32"
+            color="primary"
+          /><span>{{ logsLoading ? '正在加载日志' : '暂无日志' }}</span>
+        </div>
         <div
           v-for="entry in filteredLogs"
           :key="`${entry.timestamp}-${entry.message}`"
           class="log-line"
         >
           <span class="log-time">{{ formatTime(entry.timestamp) }}</span>
-          <v-chip :color="logColor(entry.level)" size="x-small" variant="tonal">{{
-            entry.level
-          }}</v-chip>
+          <v-chip
+            :color="logColor(entry.level)"
+            size="x-small"
+            variant="tonal"
+            >{{ entry.level }}</v-chip
+          >
           <span class="log-category">{{ entry.category }}</span>
           <span class="log-message">{{ entry.message }}</span>
         </div>
@@ -81,3 +104,5 @@ const {
     </v-card>
   </section>
 </template>
+
+<style scoped src="../styles/logs-page.css"></style>

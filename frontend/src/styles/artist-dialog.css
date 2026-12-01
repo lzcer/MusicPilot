@@ -1,0 +1,33 @@
+.artist-dialog-heading {
+  padding: 20px 24px;
+  border-bottom: 1px solid var(--mp-border);
+  font-size: 18px;
+  font-weight: 600;
+  white-space: normal;
+}
+.artist-dialog-card > .v-card-text {
+  padding: 20px 24px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+.artist-dialog-card .dialog-stack > * {
+  flex-shrink: 0;
+}
+.artist-dialog-card > .v-card-actions {
+  flex-shrink: 0;
+  padding: 12px 20px;
+  border-top: 1px solid var(--mp-border);
+}
+@media (max-width: 600px) {
+  .artist-dialog :deep(.v-overlay__content) {
+    width: calc(100% - 24px);
+    max-width: calc(100% - 24px);
+    margin: 12px;
+  }
+  .artist-dialog-heading {
+    padding: 18px 16px;
+  }
+  .artist-dialog-card.v-card > .v-card-text {
+    padding: 16px;
+  }
+}

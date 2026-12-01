@@ -377,16 +377,29 @@ watch(activeSource, (source) => {
 
 <template>
   <section class="discovery-page page-stack">
-    <v-tabs v-model="activeSource" class="discovery-source-tabs" color="primary">
-      <v-tab prepend-icon="mdi-music-note" value="qq_music">QQ 音乐</v-tab>
-      <v-tab prepend-icon="mdi-music-circle" value="netease_music">网易云音乐</v-tab>
-      <v-tab prepend-icon="mdi-apple" value="apple_music">Apple Music</v-tab>
-    </v-tabs>
+    <header class="discovery-heading">
+      <div>
+        <h1>发现音乐</h1>
+        <p>浏览热门歌曲、专辑与歌单，找到下一首收藏。</p>
+      </div>
+      <v-tabs v-model="activeSource" class="discovery-source-tabs" color="primary" aria-label="音乐来源">
+        <v-tab prepend-icon="mdi-music-note" value="qq_music">QQ 音乐</v-tab>
+        <v-tab prepend-icon="mdi-music-circle" value="netease_music">网易云音乐</v-tab>
+        <v-tab prepend-icon="mdi-apple" value="apple_music">Apple Music</v-tab>
+      </v-tabs>
+    </header>
 
-    <section v-for="resourceType in resourceTypes" :key="resourceType" class="discovery-section">
+    <section
+      v-for="resourceType in resourceTypes"
+      :key="resourceType"
+      class="discovery-section"
+      :aria-label="chartLabel(resourceType)"
+    >
       <header class="discovery-section-head">
         <div>
-          <v-icon :icon="chartIcons[resourceType]" size="20" />
+          <span class="discovery-section-icon">
+            <v-icon :icon="chartIcons[resourceType]" size="19" />
+          </span>
           <h2>{{ chartLabel(resourceType) }}</h2>
         </div>
         <v-btn
@@ -394,6 +407,8 @@ watch(activeSource, (source) => {
           append-icon="mdi-arrow-right"
           size="small"
           variant="text"
+          color="primary"
+          :aria-label="`${chartLabel(resourceType)}：查看全部`"
           @click="openChart(resourceType)"
         >
           查看全部
@@ -432,7 +447,8 @@ watch(activeSource, (source) => {
       </v-alert>
 
       <div v-else-if="chartSections[resourceType].state === 'empty'" class="discovery-empty">
-        暂无{{ chartLabel(resourceType) }}
+        <v-icon :icon="chartIcons[resourceType]" size="28" />
+        <span>暂无{{ chartLabel(resourceType) }}</span>
       </div>
 
       <div v-else-if="resourceType === 'songs'" class="discovery-song-list">
@@ -452,8 +468,8 @@ watch(activeSource, (source) => {
           />
           <span v-else class="discovery-artwork-placeholder"><v-icon icon="mdi-music-note" /></span>
           <span class="discovery-song-copy">
-            <strong>{{ item.name }}</strong>
-            <small>{{ item.artist_name || '未知歌手' }}</small>
+            <strong :title="item.name">{{ item.name }}</strong>
+            <small :title="item.artist_name || '未知歌手'">{{ item.artist_name || '未知歌手' }}</small>
           </span>
           <span class="discovery-song-genre">{{ item.genres[0] || '' }}</span>
           <v-icon icon="mdi-chevron-right" size="20" />
@@ -472,7 +488,7 @@ watch(activeSource, (source) => {
           <span v-else class="discovery-cover-placeholder">
             <v-icon :icon="chartIcons[resourceType]" size="36" />
           </span>
-          <strong>{{ item.name }}</strong>
+          <strong :title="item.name">{{ item.name }}</strong>
           <small>{{
             item.artist_name || (resourceType === 'playlists' ? currentSource.label : '未知歌手')
           }}</small>
@@ -489,6 +505,7 @@ watch(activeSource, (source) => {
             size="small"
             variant="text"
             title="关闭"
+            aria-label="关闭"
             @click="chartDialog = false"
           />
         </v-card-title>
@@ -515,7 +532,7 @@ watch(activeSource, (source) => {
                 ><v-icon icon="mdi-music-note"
               /></span>
               <span class="discovery-song-copy"
-                ><strong>{{ item.name }}</strong
+                ><strong :title="item.name">{{ item.name }}</strong
                 ><small>{{ item.artist_name || '未知歌手' }}</small></span
               >
               <span class="discovery-song-genre">{{ item.genres[0] || '' }}</span>
@@ -534,7 +551,7 @@ watch(activeSource, (source) => {
               <span v-else class="discovery-cover-placeholder"
                 ><v-icon :icon="chartIcons[chartDialogType]" size="36"
               /></span>
-              <strong>{{ item.name }}</strong>
+              <strong :title="item.name">{{ item.name }}</strong>
               <small>{{
                 item.artist_name ||
                 (chartDialogType === 'playlists' ? currentSource.label : '未知歌手')
@@ -573,6 +590,7 @@ watch(activeSource, (source) => {
             size="small"
             variant="text"
             title="关闭"
+            aria-label="关闭"
             @click="detailDialog = false"
           />
         </v-card-title>
@@ -720,53 +738,113 @@ watch(activeSource, (source) => {
 
 <style scoped>
 .discovery-source-tabs {
-  border-bottom: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
+  flex: 0 1 auto;
+  height: calc(var(--v-tabs-height) + 10px);
+  max-width: 100%;
+  padding: 4px;
+  border: 1px solid var(--mp-border);
+  border-radius: 12px;
+  background: #eef2f7;
+  --v-tabs-height: 40px;
+}
+.discovery-source-tabs :deep(.v-tab) {
+  padding-inline: 16px;
+  color: var(--mp-text-muted);
+  font-size: 13px;
+  letter-spacing: 0;
+  text-transform: none;
+}
+.discovery-source-tabs :deep(.v-tab--selected) {
+  background: rgb(var(--v-theme-surface));
+  color: rgb(var(--v-theme-primary));
+  box-shadow: 0 1px 3px rgb(32 44 64 / 8%);
+}
+.discovery-source-tabs :deep(.v-tab__slider) {
+  display: none;
+}
+.discovery-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 20px;
+}
+.discovery-heading h1 {
+  margin: 0;
+  font-size: 26px;
+  font-weight: 700;
+  letter-spacing: -0.6px;
+  line-height: 1.3;
+}
+.discovery-heading p {
+  margin: 8px 0 0;
+  color: var(--mp-text-muted);
+  font-size: 13px;
+  line-height: 1.6;
 }
 .discovery-page {
-  gap: 22px;
+  gap: 24px;
 }
 .discovery-section {
   min-width: 0;
+  padding: 20px;
+  background: rgb(var(--v-theme-surface));
+  border: 1px solid var(--mp-border);
+  border-radius: var(--mp-radius-panel);
 }
 .discovery-section-head {
   align-items: center;
   display: flex;
   justify-content: space-between;
-  margin-bottom: 10px;
+  gap: 12px;
+  margin-bottom: 18px;
 }
 .discovery-section-head > div {
   align-items: center;
   display: flex;
-  gap: 8px;
+  gap: 10px;
+}
+.discovery-section-icon {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  background: var(--mp-primary-soft);
+  color: rgb(var(--v-theme-primary));
 }
 .discovery-section-head h2 {
   font-size: 16px;
+  font-weight: 650;
   letter-spacing: 0;
   margin: 0;
 }
 .discovery-song-list {
-  border-top: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
+  border-top: 1px solid var(--mp-border);
 }
 .discovery-song-row {
   align-items: center;
   background: transparent;
   border: 0;
-  border-bottom: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
+  border-bottom: 1px solid var(--mp-border);
   color: inherit;
   display: grid;
   font: inherit;
   gap: 12px;
   grid-template-columns: 32px 48px minmax(0, 1.4fr) minmax(80px, 0.6fr) 24px;
-  min-height: 65px;
-  padding: 8px 6px;
+  min-height: 72px;
+  padding: 10px 8px;
   text-align: left;
   width: 100%;
+}
+.discovery-song-row:last-child {
+  border-bottom: 0;
 }
 .discovery-song-row:not(.discovery-skeleton-row) {
   cursor: pointer;
 }
 .discovery-song-row:not(.discovery-skeleton-row):hover {
-  background: rgba(var(--v-theme-primary), 0.05);
+  background: var(--mp-surface-soft);
 }
 .discovery-song-row:focus-visible,
 .discovery-cover-item:focus-visible {
@@ -775,7 +853,7 @@ watch(activeSource, (source) => {
 }
 .discovery-song-row img,
 .discovery-artwork-placeholder {
-  border-radius: 6px;
+  border-radius: 8px;
   height: 48px;
   object-fit: cover;
   width: 48px;
@@ -783,15 +861,20 @@ watch(activeSource, (source) => {
 .discovery-artwork-placeholder,
 .discovery-cover-placeholder {
   align-items: center;
-  background: rgba(var(--v-theme-on-surface), 0.07);
-  color: rgba(var(--v-theme-on-surface), 0.45);
+  background: var(--mp-primary-soft);
+  color: #6c87b3;
   display: flex;
   justify-content: center;
 }
 .discovery-rank {
-  color: rgba(var(--v-theme-on-surface), 0.56);
+  color: var(--mp-text-muted);
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
   text-align: center;
+}
+.discovery-song-row:nth-child(-n + 3) .discovery-rank {
+  color: rgb(var(--v-theme-primary));
+  font-weight: 700;
 }
 .discovery-song-copy {
   display: flex;
@@ -807,15 +890,19 @@ watch(activeSource, (source) => {
 }
 .discovery-song-copy strong {
   font-size: 14px;
+  font-weight: 600;
+}
+.discovery-song-copy small {
+  margin-top: 4px;
 }
 .discovery-song-copy small,
 .discovery-song-genre {
-  color: rgba(var(--v-theme-on-surface), 0.6);
+  color: var(--mp-text-muted);
   font-size: 12px;
 }
 .discovery-cover-grid {
   display: grid;
-  gap: 16px;
+  gap: 20px;
   grid-template-columns: repeat(5, minmax(0, 1fr));
 }
 .discovery-cover-item {
@@ -827,19 +914,28 @@ watch(activeSource, (source) => {
   min-width: 0;
   padding: 0;
   text-align: left;
+  border-radius: 10px;
 }
 .discovery-cover-item img,
 .discovery-cover-placeholder,
 .discovery-cover-skeleton {
   aspect-ratio: 1;
-  border-radius: 8px;
+  border-radius: 10px;
   display: flex;
   object-fit: cover;
   width: 100%;
 }
+.discovery-cover-skeleton :deep(.v-skeleton-loader__image) {
+  height: 100%;
+}
 .discovery-cover-item:hover img,
 .discovery-cover-item:hover .discovery-cover-placeholder {
-  outline: 3px solid rgba(var(--v-theme-primary), 0.25);
+  outline: 2px solid #b8ccf6;
+  outline-offset: 2px;
+}
+.discovery-cover-item:hover strong,
+.discovery-song-row:hover strong {
+  color: rgb(var(--v-theme-primary));
 }
 .discovery-cover-item strong,
 .discovery-cover-item small {
@@ -849,25 +945,34 @@ watch(activeSource, (source) => {
   white-space: nowrap;
 }
 .discovery-cover-item strong {
-  font-size: 13px;
-  margin-top: 8px;
+  font-size: 14px;
+  font-weight: 600;
+  margin-top: 12px;
 }
 .discovery-cover-item small {
-  color: rgba(var(--v-theme-on-surface), 0.58);
-  font-size: 11px;
-  margin-top: 2px;
+  color: var(--mp-text-muted);
+  font-size: 12px;
+  margin-top: 4px;
 }
 .discovery-skeleton-row {
   grid-template-columns: 32px 48px minmax(0, 1fr);
 }
 .discovery-empty {
-  color: rgba(var(--v-theme-on-surface), 0.58);
-  padding: 24px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  min-height: 140px;
+  color: var(--mp-text-muted);
+  font-size: 13px;
+  padding: 24px 16px;
   text-align: center;
 }
 .discovery-error-content {
   align-items: center;
   display: flex;
+  flex-wrap: wrap;
   gap: 12px;
   justify-content: space-between;
 }
@@ -876,12 +981,14 @@ watch(activeSource, (source) => {
 }
 .discovery-dialog-title {
   align-items: center;
-  border-bottom: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
+  border-bottom: 1px solid var(--mp-border);
   display: flex;
   flex: 0 0 auto;
   font-size: 17px;
   justify-content: space-between;
-  min-height: 56px;
+  min-height: 64px;
+  padding-inline: 22px 14px;
+  background: var(--mp-surface-soft);
 }
 .discovery-chart-dialog-body {
   padding-top: 16px;
@@ -901,16 +1008,23 @@ watch(activeSource, (source) => {
 .discovery-detail-head {
   display: grid;
   flex: 0 0 auto;
-  gap: 22px;
-  grid-template-columns: 150px minmax(0, 1fr);
-  padding: 22px;
+  gap: 24px;
+  grid-template-columns: 160px minmax(0, 1fr);
+  max-height: min(47vh, 495px);
+  min-height: 0;
+  overflow-y: auto;
+  padding: 24px;
 }
 .discovery-detail-cover {
   aspect-ratio: 1;
-  border-radius: 8px;
-  height: 150px;
+  border-radius: 12px;
+  height: 160px;
   object-fit: cover;
-  width: 150px;
+  width: 160px;
+}
+.discovery-detail-copy {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .discovery-detail-loading > :last-child {
   min-width: 0;
@@ -922,16 +1036,18 @@ watch(activeSource, (source) => {
 }
 .discovery-detail-copy h2 {
   font-size: 24px;
+  font-weight: 700;
   line-height: 31px;
-  margin: 5px 0 2px;
+  margin: 8px 0 6px;
   overflow-wrap: anywhere;
 }
 .discovery-detail-subtitle {
+  color: var(--mp-text-muted);
   font-size: 14px;
   margin: 0;
 }
 .discovery-detail-description {
-  color: rgba(var(--v-theme-on-surface), 0.65);
+  color: var(--mp-text-muted);
   font-size: 12px;
   line-height: 19px;
   margin: 10px 0 0;
@@ -941,18 +1057,18 @@ watch(activeSource, (source) => {
   white-space: pre-line;
 }
 .discovery-detail-meta {
-  color: rgba(var(--v-theme-on-surface), 0.58);
+  color: var(--mp-text-muted);
   display: flex;
   flex-wrap: wrap;
-  font-size: 11px;
-  gap: 12px;
+  font-size: 12px;
+  gap: 6px 12px;
   margin-top: 12px;
 }
 .discovery-detail-error {
   padding: 24px;
 }
 .discovery-song-facts {
-  border-top: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
+  border-top: 1px solid var(--mp-border);
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
@@ -965,21 +1081,22 @@ watch(activeSource, (source) => {
   display: grid;
   font-size: 13px;
   gap: 16px;
-  grid-template-columns: 110px 1fr;
-  padding: 11px 0;
+  grid-template-columns: 110px minmax(0, 1fr);
+  padding: 14px 0;
 }
 .discovery-song-facts dl > div + div {
-  border-top: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
+  border-top: 1px solid var(--mp-border);
 }
 .discovery-song-facts dt {
-  color: rgba(var(--v-theme-on-surface), 0.58);
+  color: var(--mp-text-muted);
 }
 .discovery-song-facts dd {
   font-weight: 600;
   margin: 0;
+  overflow-wrap: anywhere;
 }
 .discovery-track-section {
-  border-top: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
+  border-top: 1px solid var(--mp-border);
   display: flex;
   flex: 1 1 auto;
   flex-direction: column;
@@ -1000,15 +1117,15 @@ watch(activeSource, (source) => {
   grid-template-columns: 34px 38px minmax(0, 1.35fr) minmax(0, 1fr) 54px;
 }
 .discovery-track-head {
-  color: rgba(var(--v-theme-on-surface), 0.5);
+  color: var(--mp-text-muted);
   flex: 0 0 34px;
-  font-size: 10px;
+  font-size: 12px;
   height: 34px;
 }
 .discovery-track-row {
-  border-bottom: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
-  font-size: 12px;
-  min-height: 52px;
+  border-bottom: 1px solid var(--mp-border);
+  font-size: 13px;
+  min-height: 58px;
 }
 .discovery-track-row img,
 .discovery-track-row .discovery-artwork-placeholder {
@@ -1022,6 +1139,9 @@ watch(activeSource, (source) => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.discovery-track-row strong {
+  font-weight: 600;
 }
 .discovery-detail-actions {
   display: flex;
@@ -1056,8 +1176,9 @@ watch(activeSource, (source) => {
 }
 .discovery-load-more-error {
   align-items: center;
-  color: rgba(var(--v-theme-on-surface), 0.62);
+  color: var(--mp-text-muted);
   display: flex;
+  flex-wrap: wrap;
   font-size: 12px;
   gap: 8px;
   justify-content: center;
@@ -1071,12 +1192,22 @@ watch(activeSource, (source) => {
 }
 @media (max-width: 600px) {
   .discovery-page {
-    gap: 18px;
+    gap: 20px;
+  }
+  .discovery-heading {
+    gap: 16px;
+  }
+  .discovery-section {
+    padding: 16px 12px;
+  }
+  .discovery-source-tabs {
+    width: 100%;
   }
   .discovery-source-tabs :deep(.v-slide-group__content) {
     justify-content: space-between;
   }
   .discovery-source-tabs :deep(.v-tab) {
+    flex: 1 1 auto;
     font-size: 12px;
     min-width: 0;
     padding: 0 7px;
@@ -1091,7 +1222,8 @@ watch(activeSource, (source) => {
   }
   .discovery-song-row {
     gap: 8px;
-    grid-template-columns: 24px 42px minmax(0, 1fr) 20px;
+    padding-inline: 0;
+    grid-template-columns: 20px 42px minmax(0, 1fr) 16px;
   }
   .discovery-song-row img,
   .discovery-artwork-placeholder {
@@ -1102,17 +1234,21 @@ watch(activeSource, (source) => {
     display: none;
   }
   .discovery-dialog-card {
-    height: 100%;
-    max-height: none;
+    max-height: min(86dvh, 900px);
+  }
+  .discovery-dialog-title {
+    min-height: 56px;
+    padding-inline: 16px 8px;
   }
   .discovery-detail-head {
     gap: 14px;
-    grid-template-columns: 96px minmax(0, 1fr);
+    grid-template-columns: 80px minmax(0, 1fr);
+    max-height: min(47dvh, 495px);
     padding: 16px;
   }
   .discovery-detail-cover {
-    height: 96px;
-    width: 96px;
+    height: 80px;
+    width: 80px;
   }
   .discovery-detail-copy h2 {
     font-size: 19px;
@@ -1137,7 +1273,7 @@ watch(activeSource, (source) => {
     padding: 0 16px 16px;
   }
   .discovery-song-facts dl > div {
-    grid-template-columns: 84px 1fr;
+    grid-template-columns: 68px minmax(0, 1fr);
   }
 }
 </style>

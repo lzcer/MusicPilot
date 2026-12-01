@@ -17,8 +17,8 @@ const {
 </script>
 
 <template>
-  <v-dialog v-model="databaseImportFileDialog" max-width="560">
-    <v-card title="导入数据库">
+  <v-dialog v-model="databaseImportFileDialog" max-width="560" scrollable>
+    <v-card class="mp-dialog-card" title="导入数据库">
       <v-card-text class="dialog-stack">
         <input
           ref="databaseImportFileInput"
@@ -38,7 +38,9 @@ const {
           @drop.prevent="handleDatabaseImportDrop"
         >
           <v-icon icon="mdi-file-upload-outline" size="36" />
-          <span>{{ selectedDatabaseImportFile()?.name || '拖放数据库导出包到这里' }}</span>
+          <span>{{
+            selectedDatabaseImportFile()?.name || '拖放数据库导出包到这里'
+          }}</span>
           <small>点击选择 zip 文件</small>
         </button>
         <div v-if="databaseImportSecondConfirm" class="database-import-warning">
@@ -47,7 +49,11 @@ const {
       </v-card-text>
       <v-card-actions>
         <v-spacer />
-        <v-btn variant="text" :disabled="databaseImporting" @click="closeDatabaseImportFileDialog">
+        <v-btn
+          variant="text"
+          :disabled="databaseImporting"
+          @click="closeDatabaseImportFileDialog"
+        >
           取消
         </v-btn>
         <v-btn
@@ -55,6 +61,7 @@ const {
           :disabled="!selectedDatabaseImportFile()"
           :loading="databaseImporting"
           @click="confirmDatabaseImport"
+          variant="flat"
         >
           {{ databaseImportSecondConfirm ? '确认导入' : '确认' }}
         </v-btn>
@@ -62,3 +69,5 @@ const {
     </v-card>
   </v-dialog>
 </template>
+
+<style scoped src="../styles/management-dialog.css"></style>

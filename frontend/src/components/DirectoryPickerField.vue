@@ -4,7 +4,7 @@
     :close-on-content-click="false"
     location="bottom start"
     max-width="560"
-    min-width="360"
+    min-width="0"
   >
     <template #activator="{ props: activatorProps }">
       <v-text-field
@@ -36,6 +36,7 @@
           :disabled="loading"
           block
           class="directory-picker-parent"
+          color="primary"
           prepend-icon="mdi-arrow-up"
           variant="text"
           @click="loadDirectory(parentPath)"
@@ -44,11 +45,21 @@
         </v-btn>
 
         <v-progress-linear v-if="loading" color="primary" indeterminate />
-        <v-alert v-if="error" class="mb-2" density="compact" type="error" variant="tonal">
+        <v-alert
+          v-if="error"
+          class="mb-2"
+          density="compact"
+          type="error"
+          variant="tonal"
+        >
           {{ error }}
         </v-alert>
 
-        <v-list v-if="entries.length" class="directory-picker-list" density="compact">
+        <v-list
+          v-if="entries.length"
+          class="directory-picker-list"
+          density="compact"
+        >
           <v-list-item
             v-for="entry in entries"
             :key="entry.path"
@@ -66,7 +77,10 @@
 
       <v-divider />
       <v-card-actions class="directory-picker-actions">
-        <div class="directory-picker-current" :title="currentPath || '请选择磁盘'">
+        <div
+          class="directory-picker-current"
+          :title="currentPath || '请选择磁盘'"
+        >
           {{ currentPath || '请选择磁盘' }}
         </div>
         <v-spacer />
@@ -204,14 +218,29 @@ function selectCurrentDirectory() {
 
 .directory-picker-actions {
   min-width: 0;
+  flex-wrap: wrap;
+  padding: 12px;
 }
 
 .directory-picker-current {
   color: rgb(var(--v-theme-on-surface-variant));
   font-size: 12px;
-  max-width: 220px;
+  width: 100%;
+  max-width: none;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.directory-picker-panel {
+  border-color: var(--mp-border);
+}
+.directory-picker-breadcrumbs .v-btn {
+  color: rgb(var(--v-theme-primary));
+}
+.directory-picker-list :deep(.v-list-item-title) {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  font-size: 13px;
 }
 </style>

@@ -2,6 +2,7 @@ import { h } from 'vue'
 import type { IconProps } from 'vuetify'
 import { aliases, mdi } from 'vuetify/iconsets/mdi-svg'
 import {
+  mdiBellOutline,
   mdiAccountMusicOutline,
   mdiAccountPlus,
   mdiAlbum,
@@ -85,6 +86,7 @@ const paths: Record<string, string> = {
   'mdi-alert-circle': mdiAlertCircle,
   'mdi-alert-circle-outline': mdiAlertCircleOutline,
   'mdi-api': mdiApi,
+  'mdi-bell-outline': mdiBellOutline,
   'mdi-apple': mdiApple,
   'mdi-arrow-down': mdiArrowDown,
   'mdi-arrow-right': mdiArrowRight,

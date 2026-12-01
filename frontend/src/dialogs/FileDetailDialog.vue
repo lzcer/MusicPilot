@@ -18,10 +18,19 @@ const {
 
 <template>
   <v-dialog v-model="fileDetailDialog" max-width="900" scrollable>
-    <v-card :title="fileDetail?.name || '音频详情'">
-      <v-progress-linear v-if="fileDetailLoading" indeterminate color="primary" />
+    <v-card class="file-detail-card">
+      <v-card-title class="file-detail-title">{{
+        fileDetail?.name || '音频详情'
+      }}</v-card-title>
+      <v-progress-linear
+        v-if="fileDetailLoading"
+        indeterminate
+        color="primary"
+      />
       <v-card-text class="file-detail-body">
-        <div v-if="fileDetailLoading" class="file-detail-loading">正在读取音频详情...</div>
+        <div v-if="fileDetailLoading" class="file-detail-loading">
+          正在读取音频详情...
+        </div>
         <v-alert v-else-if="fileDetailError" type="error" variant="tonal">
           {{ fileDetailError }}
         </v-alert>
@@ -120,7 +129,9 @@ const {
 
             <section class="file-detail-section file-detail-lyrics-section">
               <h3>歌词</h3>
-              <pre v-if="fileDetail.lyrics" class="file-detail-lyrics">{{ fileDetail.lyrics }}</pre>
+              <pre v-if="fileDetail.lyrics" class="file-detail-lyrics">{{
+                fileDetail.lyrics
+              }}</pre>
               <div v-else class="file-detail-empty-value">-</div>
             </section>
           </div>
@@ -133,3 +144,75 @@ const {
     </v-card>
   </v-dialog>
 </template>
+
+<style scoped>
+.file-detail-title {
+  padding: 24px 24px 16px;
+  font-size: 20px;
+  font-weight: 700;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+  flex-shrink: 0;
+}
+.file-detail-card > .v-card-text {
+  padding: 8px 24px 24px;
+}
+.file-detail-card > .v-card-actions {
+  padding: 12px 24px;
+  border-top: 1px solid var(--mp-border);
+}
+.file-detail-cover-panel {
+  background: var(--mp-primary-soft);
+  border-color: var(--mp-border);
+  border-radius: 14px;
+}
+.file-detail-cover-empty {
+  color: var(--mp-text-muted);
+  font-size: 13px;
+}
+.file-detail-section {
+  padding-bottom: 20px;
+  border-bottom: 1px solid var(--mp-border);
+}
+.file-detail-section:last-child {
+  padding-bottom: 0;
+  border: 0;
+}
+.file-detail-section h3 {
+  font-size: 14px;
+  margin-bottom: 14px;
+}
+.file-detail-list {
+  font-size: 13px;
+  line-height: 1.7;
+  gap: 12px 20px;
+}
+.file-detail-list dt {
+  color: var(--mp-text-muted);
+}
+.file-detail-section:first-child .file-detail-list > div:nth-child(-n + 2) {
+  grid-column: 1 / -1;
+}
+.file-detail-lyrics {
+  background: var(--mp-surface-soft);
+  color: var(--mp-text-muted);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 600px) {
+  .file-detail-title {
+    padding: 20px 16px 12px;
+    font-size: 18px;
+  }
+  .file-detail-card > .v-card-text {
+    padding: 8px 16px 20px;
+  }
+  .file-detail-card > .v-card-actions {
+    padding: 12px 16px;
+  }
+  .file-detail-cover-panel {
+    max-width: 180px;
+  }
+}
+</style>

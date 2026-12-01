@@ -27,13 +27,27 @@ const {
 </script>
 
 <template>
-  <v-dialog v-model="playlistAddDialog" :persistent="playlistAddSavingKey !== null" max-width="820">
-    <v-card :title="playlistAddSource === 'library' ? '从音乐库添加' : '从网络添加'">
+  <v-dialog
+    v-model="playlistAddDialog"
+    :persistent="playlistAddSavingKey !== null"
+    max-width="820"
+    scrollable
+    class="playlist-dialog"
+  >
+    <v-card class="playlist-dialog-card">
+      <v-card-title class="playlist-dialog-heading">{{
+        playlistAddSource === 'library' ? '从音乐库添加' : '从网络添加'
+      }}</v-card-title>
       <v-card-text>
-        <v-form class="toolbar-row dialog-filter-row" @submit.prevent="searchPlaylistAddCandidates">
+        <v-form
+          class="toolbar-row dialog-filter-row"
+          @submit.prevent="searchPlaylistAddCandidates"
+        >
           <v-text-field
             v-model="playlistAddQuery"
-            :label="playlistAddSource === 'library' ? '歌名、歌手或专辑' : '歌名'"
+            :label="
+              playlistAddSource === 'library' ? '歌名、歌手或专辑' : '歌名'
+            "
             prepend-inner-icon="mdi-magnify"
             density="compact"
             hide-details
@@ -49,7 +63,8 @@ const {
           />
           <v-btn
             type="submit"
-            variant="tonal"
+            color="primary"
+            variant="flat"
             :disabled="
               playlistAddSource === 'network' &&
               !trimmedInput(playlistAddQuery) &&
@@ -67,14 +82,33 @@ const {
           class="mb-3"
         >
           <div class="d-flex align-center justify-space-between flex-wrap ga-2">
-            <span>歌单中已存在：{{ playlistTrackLabel(playlistAddDuplicate) }}</span>
-            <v-btn variant="text" size="small" @click="locatePlaylistTrack(playlistAddDuplicate)">
+            <span
+              >歌单中已存在：{{
+                playlistTrackLabel(playlistAddDuplicate)
+              }}</span
+            >
+            <v-btn
+              variant="text"
+              size="small"
+              @click="locatePlaylistTrack(playlistAddDuplicate)"
+            >
               在歌单中查看
             </v-btn>
           </div>
         </v-alert>
-        <v-progress-linear v-if="playlistAddLoading" indeterminate color="primary" />
+        <v-progress-linear
+          v-if="playlistAddLoading"
+          indeterminate
+          color="primary"
+        />
+        <div
+          v-if="!playlistAddCandidates.length && !playlistAddLoading"
+          class="playlist-add-empty"
+        >
+          {{ playlistAddSearched ? '没有找到歌曲' : '输入歌名或歌手搜索歌曲' }}
+        </div>
         <v-table
+          v-else
           class="playlist-add-table fixed-table"
           fixed-header
           height="min(48vh, 420px)"
@@ -90,7 +124,9 @@ const {
           </thead>
           <tbody>
             <tr v-for="candidate in playlistAddCandidates" :key="candidate.key">
-              <td class="truncate-cell" :title="candidate.title">{{ candidate.title }}</td>
+              <td class="truncate-cell" :title="candidate.title">
+                {{ candidate.title }}
+              </td>
               <td class="truncate-cell" :title="candidate.artist ?? undefined">
                 {{ candidate.artist || '-' }}
               </td>
@@ -105,7 +141,8 @@ const {
                   :loading="playlistAddSavingKey === candidate.key"
                   :disabled="
                     playlistAddedKeys.has(candidate.key) ||
-                    (playlistAddSavingKey !== null && playlistAddSavingKey !== candidate.key)
+                    (playlistAddSavingKey !== null &&
+                      playlistAddSavingKey !== candidate.key)
                   "
                   @click="addPlaylistCandidate(candidate)"
                 >
@@ -119,14 +156,12 @@ const {
                 </v-btn>
               </td>
             </tr>
-            <tr v-if="!playlistAddCandidates.length && !playlistAddLoading">
-              <td colspan="4" class="empty-cell">
-                {{ playlistAddSearched ? '没有找到歌曲' : '输入歌名或歌手搜索歌曲' }}
-              </td>
-            </tr>
           </tbody>
         </v-table>
-        <div v-if="playlistAddSource === 'library' && playlistAddTotal" class="pagination-row">
+        <div
+          v-if="playlistAddSource === 'library' && playlistAddTotal"
+          class="pagination-row"
+        >
           <v-pagination
             v-model="playlistAddPage"
             :length="Math.ceil(playlistAddTotal / playlistAddPageSize)"
@@ -134,10 +169,13 @@ const {
             total-visible="5"
             @update:model-value="loadPlaylistAddCandidates()"
           />
-          <v-chip color="secondary" variant="tonal">共 {{ playlistAddTotal }} 首</v-chip>
+          <v-chip variant="outlined" class="mp-info-badge">共 {{ playlistAddTotal }} 首</v-chip
+          >
         </div>
         <div
-          v-else-if="playlistAddSource === 'network' && playlistAddNextOffset !== null"
+          v-else-if="
+            playlistAddSource === 'network' && playlistAddNextOffset !== null
+          "
           class="pagination-row"
         >
           <v-btn
@@ -161,3 +199,21 @@ const {
     </v-card>
   </v-dialog>
 </template>
+
+<style scoped src="../styles/playlist-dialog.css"></style>
+<style scoped>
+.playlist-add-table :deep(td) {
+  height: 54px;
+}
+.playlist-add-table :deep(tbody tr:hover td) {
+  background: #f8faff;
+}
+.playlist-add-empty {
+  display: grid;
+  place-items: center;
+  min-height: 180px;
+  padding: 24px;
+  color: var(--mp-text-muted);
+  font-size: 13px;
+}
+</style>

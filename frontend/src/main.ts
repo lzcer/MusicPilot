@@ -7,6 +7,7 @@ import { icons } from './plugins/icons'
 import { createPinia } from 'pinia'
 import router from './router'
 import './style.css'
+import './styles/theme.css'
 import App from './App.vue'
 
 const vuetify = createVuetify({
@@ -25,6 +26,10 @@ const vuetify = createVuetify({
           secondary: '#475569',
           background: '#f6f8fb',
           surface: '#ffffff',
+          'on-background': '#202c40',
+          'on-surface': '#202c40',
+          'surface-variant': '#edf2f8',
+          'on-surface-variant': '#526078',
           error: '#dc2626',
           warning: '#d97706',
           success: '#059669',
@@ -35,7 +40,7 @@ const vuetify = createVuetify({
   },
   defaults: {
     VBtn: { rounded: 'lg' },
-    VCard: { rounded: 'lg', elevation: 0 },
+    VCard: { elevation: 0 },
     VTextField: { variant: 'outlined', density: 'compact' },
     VTextarea: { variant: 'outlined', density: 'compact' },
     VAutocomplete: { variant: 'outlined', density: 'compact' },

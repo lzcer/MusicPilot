@@ -1,0 +1,190 @@
+:root {
+  --mp-text-muted: #657187;
+  --mp-border: #e6ebf2;
+  --mp-surface-soft: #f8fafc;
+  --mp-primary-soft: #edf3ff;
+  --mp-radius-control: 8px;
+  --mp-radius-panel: 14px;
+}
+
+.v-application {
+  font-family: inherit;
+}
+
+.v-chip.mp-info-badge {
+  color: var(--mp-text-muted);
+  background: var(--mp-surface-soft);
+  border-color: var(--mp-border);
+}
+
+.workspace-navigation.v-navigation-drawer {
+  border-inline-end: 1px solid var(--mp-border);
+}
+
+.brand-block {
+  min-height: 84px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 20px 24px;
+}
+
+.brand-mark {
+  display: block;
+  flex: none;
+  border-radius: 10px;
+}
+
+.brand-block .brand-title {
+  font-size: 19px;
+  letter-spacing: -0.5px;
+}
+
+.brand-subtitle {
+  margin-top: 5px;
+  color: var(--mp-text-muted);
+  font-size: 11px;
+  letter-spacing: 0.5px;
+}
+
+.workspace-navigation .nav-list {
+  padding: 0 14px 12px;
+}
+
+.workspace-navigation .nav-list .v-list-item {
+  min-height: 40px;
+  padding-inline: 14px;
+  color: #526078;
+}
+
+.workspace-navigation .nav-list .v-list-item + .v-list-item,
+.workspace-navigation .nav-list .v-list-subheader + .v-list-item {
+  margin-top: 2px;
+}
+
+.workspace-navigation .nav-list .v-list-item-title {
+  font-size: 14px;
+  font-weight: 500;
+  letter-spacing: 0;
+}
+
+.workspace-navigation .nav-list .v-list-item__prepend > .v-icon {
+  font-size: 21px;
+  opacity: 1;
+}
+
+.workspace-navigation .nav-list .v-list-item__prepend > .v-list-item__spacer {
+  width: 13px;
+}
+
+.workspace-navigation .nav-list .v-list-item--active {
+  background: var(--mp-primary-soft);
+  color: rgb(var(--v-theme-primary));
+}
+
+.workspace-navigation .nav-list .v-list-item--active .v-list-item-title {
+  font-weight: 650;
+}
+
+.workspace-navigation .nav-list .v-list-item--active > .v-list-item__overlay {
+  opacity: 0;
+}
+
+.workspace-navigation .nav-list .v-list-item:focus-visible {
+  outline: 2px solid rgb(var(--v-theme-primary));
+  outline-offset: 2px;
+}
+
+.nav-list .nav-group-divider {
+  margin: 8px 14px 0;
+  border-color: var(--mp-border);
+  opacity: 1;
+}
+
+.workspace-navigation .nav-list .nav-group-title {
+  min-height: 24px;
+  padding-inline: 14px;
+  color: var(--mp-text-muted);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 1px;
+  line-height: 24px;
+}
+
+.workspace-topbar.v-app-bar {
+  border-bottom: 1px solid var(--mp-border);
+}
+
+.workspace-topbar .v-toolbar__content {
+  gap: 4px;
+  padding-inline: 12px 20px;
+}
+
+.workspace-topbar .workspace-menu-toggle {
+  color: var(--mp-text-muted);
+}
+
+.workspace-topbar .workspace-page-title {
+  margin-inline-start: 8px;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.v-theme--musicpilot.v-card {
+  border: 1px solid var(--mp-border);
+  border-radius: var(--mp-radius-panel);
+}
+
+.v-theme--musicpilot .v-card-title {
+  font-weight: 600;
+  letter-spacing: 0;
+}
+
+.v-dialog.v-theme--musicpilot:not(.v-dialog--fullscreen) > .v-overlay__content > .v-card {
+  border-radius: 16px;
+  box-shadow: 0 20px 64px rgb(32 44 64 / 16%);
+}
+
+.v-theme--musicpilot.v-btn {
+  font-weight: 600;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.v-theme--musicpilot.v-btn--variant-elevated {
+  box-shadow: 0 1px 2px rgb(32 44 64 / 8%);
+}
+
+.v-theme--musicpilot.v-field--variant-outlined {
+  border-radius: var(--mp-radius-control);
+  background: rgb(var(--v-theme-surface));
+}
+
+.v-theme--musicpilot.v-table > .v-table__wrapper > table > thead > tr > th {
+  background: var(--mp-surface-soft);
+  border-bottom-color: var(--mp-border);
+  color: var(--mp-text-muted);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.v-theme--musicpilot.v-table > .v-table__wrapper > table > tbody > tr:not(:last-child) > td {
+  border-bottom-color: var(--mp-border);
+}
+
+@media (max-width: 600px) {
+  .workspace-topbar .v-toolbar__content {
+    gap: 0;
+    padding-inline: 8px;
+  }
+
+  .workspace-topbar .workspace-page-title {
+    margin-inline-start: 4px;
+  }
+
+  .workspace-topbar .v-btn:not(.v-btn--icon) {
+    min-width: 0;
+    padding-inline: 10px;
+    font-size: 12px;
+  }
+}

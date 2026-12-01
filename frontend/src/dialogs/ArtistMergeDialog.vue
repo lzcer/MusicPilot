@@ -5,8 +5,14 @@ const { artists, artistMergeDialog, artistMergeForm, confirmMergeArtists } = use
 </script>
 
 <template>
-  <v-dialog v-model="artistMergeDialog" max-width="480">
-    <v-card title="合并歌手">
+  <v-dialog
+    v-model="artistMergeDialog"
+    max-width="480"
+    scrollable
+    class="artist-dialog"
+  >
+    <v-card class="artist-dialog-card">
+      <v-card-title class="artist-dialog-heading">合并歌手</v-card-title>
       <v-card-text class="dialog-stack">
         <p class="mb-2">
           将另一个歌手合并到
@@ -31,10 +37,17 @@ const { artists, artistMergeDialog, artistMergeForm, confirmMergeArtists } = use
       <v-card-actions>
         <v-spacer />
         <v-btn variant="text" @click="artistMergeDialog = false">取消</v-btn>
-        <v-btn color="warning" :disabled="!artistMergeForm.source_id" @click="confirmMergeArtists">
+        <v-btn
+          color="warning"
+          variant="flat"
+          :disabled="!artistMergeForm.source_id"
+          @click="confirmMergeArtists"
+        >
           合并
         </v-btn>
       </v-card-actions>
     </v-card>
   </v-dialog>
 </template>
+
+<style scoped src="../styles/artist-dialog.css"></style>

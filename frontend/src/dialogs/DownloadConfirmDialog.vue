@@ -58,7 +58,7 @@ const {
         </div>
         <div class="confirm-row confirm-size-row">
           <v-icon icon="mdi-database" size="34" />
-          <v-chip size="large" variant="tonal">{{ formatSize(pendingDownload.size_bytes) }}</v-chip>
+          <v-chip size="large" variant="outlined" class="mp-info-badge">{{ formatSize(pendingDownload.size_bytes) }}</v-chip>
           <v-btn
             color="primary"
             variant="text"

@@ -11,15 +11,22 @@ const {
 </script>
 
 <template>
-  <v-dialog v-model="downloadDeleteDialog" max-width="420">
-    <v-card title="确认删除">
-      <v-card-text> 请选择{{ pendingDownloadDeleteLabel }}的删除方式。 </v-card-text>
+  <v-dialog v-model="downloadDeleteDialog" max-width="420" scrollable>
+    <v-card class="mp-dialog-card" title="确认删除">
+      <v-card-text>
+        请选择{{ pendingDownloadDeleteLabel }}的删除方式。
+      </v-card-text>
       <v-card-actions class="delete-action-buttons">
-        <v-btn variant="text" :disabled="downloadDeleting" @click="downloadDeleteDialog = false">
+        <v-btn
+          variant="text"
+          :disabled="downloadDeleting"
+          @click="downloadDeleteDialog = false"
+        >
           取消
         </v-btn>
         <v-spacer />
         <v-btn
+          color="primary"
           variant="tonal"
           :disabled="downloadDeleting"
           :loading="activeDownloadDeleteMode === 'record_only'"
@@ -32,6 +39,7 @@ const {
           :disabled="downloadDeleting"
           :loading="activeDownloadDeleteMode === 'all'"
           @click="confirmDeleteDownloads('all')"
+          variant="flat"
         >
           删除全部
         </v-btn>
@@ -39,3 +47,5 @@ const {
     </v-card>
   </v-dialog>
 </template>
+
+<style scoped src="../styles/management-dialog.css"></style>

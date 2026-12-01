@@ -1,0 +1,70 @@
+.playlist-dialog-card .playlist-dialog-heading {
+  padding: 20px 24px;
+  border-bottom: 1px solid var(--mp-border);
+  font-size: 18px;
+  font-weight: 600;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.playlist-dialog-card > .v-card-text {
+  min-width: 0;
+  padding: 20px 24px;
+}
+.playlist-dialog-card .dialog-stack > * {
+  flex-shrink: 0;
+}
+.playlist-dialog-card .dialog-filter-row {
+  padding: 16px;
+  border: 1px solid var(--mp-border);
+  border-radius: 12px;
+  background: var(--mp-surface-soft);
+}
+.playlist-dialog-card :deep(th) {
+  color: var(--mp-text-muted);
+  font-size: 12px;
+}
+.playlist-dialog-card :deep(td) {
+  font-size: 13px;
+}
+.playlist-dialog-card :deep(thead .sticky-action-col),
+.playlist-dialog-card :deep(thead .sticky-track-col) {
+  background: var(--mp-surface-soft);
+}
+.playlist-dialog-card > .v-card-actions {
+  flex-shrink: 0;
+  padding: 12px 20px;
+  border-top: 1px solid var(--mp-border);
+}
+.playlist-dialog-card .pagination-row {
+  flex-wrap: wrap;
+  border-color: var(--mp-border);
+}
+.playlist-dialog-card :deep(.v-pagination__list) {
+  flex-wrap: wrap;
+}
+@media (max-width: 600px) {
+  .playlist-dialog :deep(.v-overlay__content) {
+    width: calc(100% - 24px);
+    max-width: calc(100% - 24px);
+    margin: 12px;
+  }
+  .playlist-dialog-card .playlist-dialog-heading {
+    padding: 18px 16px;
+  }
+  .playlist-dialog-card.v-card > .v-card-text {
+    padding: 16px;
+  }
+  .playlist-dialog-card .dialog-filter-row {
+    padding: 12px;
+    gap: 12px;
+  }
+  .playlist-dialog-card .dialog-filter-row > .v-input {
+    flex: 1 1 100%;
+    min-width: 0;
+  }
+  .playlist-dialog-card .pagination-row {
+    justify-content: center;
+    gap: 8px;
+    padding-inline: 0;
+  }
+}

@@ -12,8 +12,14 @@ const {
 </script>
 
 <template>
-  <v-dialog v-model="playlistLibrarySyncDialog" max-width="520">
-    <v-card title="同步到音乐库">
+  <v-dialog
+    v-model="playlistLibrarySyncDialog"
+    max-width="520"
+    scrollable
+    class="playlist-dialog"
+  >
+    <v-card class="playlist-dialog-card">
+      <v-card-title class="playlist-dialog-heading">同步到音乐库</v-card-title>
       <v-card-text class="dialog-stack">
         <div class="muted">
           {{ playlistLibrarySyncForm.playlist?.name || '-' }}
@@ -46,10 +52,16 @@ const {
       </v-card-text>
       <v-card-actions>
         <v-spacer />
-        <v-btn variant="text" @click="playlistLibrarySyncDialog = false">取消</v-btn>
+        <v-btn variant="text" @click="playlistLibrarySyncDialog = false"
+          >取消</v-btn
+        >
         <v-btn
           color="primary"
-          :disabled="!playlistLibrarySyncForm.media_server_id || !playlistLibrarySyncForm.playlist"
+          variant="flat"
+          :disabled="
+            !playlistLibrarySyncForm.media_server_id ||
+            !playlistLibrarySyncForm.playlist
+          "
           :loading="
             playlistLibrarySyncForm.playlist
               ? isPlaylistSyncingToLibrary(playlistLibrarySyncForm.playlist.id)
@@ -63,3 +75,5 @@ const {
     </v-card>
   </v-dialog>
 </template>
+
+<style scoped src="../styles/playlist-dialog.css"></style>

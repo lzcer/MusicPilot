@@ -26,14 +26,24 @@ function reload() {
 
 <template>
   <div class="workspace" @click="activeConfigMenu = null">
-    <v-navigation-drawer v-model="drawer" width="244">
+    <v-navigation-drawer
+      id="workspace-navigation"
+      v-model="drawer"
+      width="244"
+      class="workspace-navigation"
+      aria-label="主导航"
+    >
       <div class="brand-block">
-        <div class="brand-title">MusicPilot</div>
-        <div class="brand-subtitle">音乐库自动化</div>
+        <img class="brand-mark" src="/favicon.png" width="36" height="36" alt="" />
+        <div>
+          <div class="brand-title">MusicPilot</div>
+          <div class="brand-subtitle">音乐库自动化</div>
+        </div>
       </div>
       <v-list nav density="compact" class="nav-list">
         <v-list-item
           :active="activePage === 'dashboard'"
+          :aria-current="activePage === 'dashboard' ? 'page' : undefined"
           prepend-icon="mdi-view-dashboard-outline"
           title="仪表盘"
           rounded="lg"
@@ -41,6 +51,7 @@ function reload() {
         />
         <v-list-item
           :active="activePage === 'discovery'"
+          :aria-current="activePage === 'discovery' ? 'page' : undefined"
           prepend-icon="mdi-compass-outline"
           title="发现"
           rounded="lg"
@@ -54,6 +65,7 @@ function reload() {
             v-for="item in group.items"
             :key="item.value"
             :active="activePage === item.value"
+            :aria-current="activePage === item.value ? 'page' : undefined"
             :prepend-icon="item.icon"
             :title="item.title"
             rounded="lg"
@@ -62,12 +74,26 @@ function reload() {
         </template>
       </v-list>
     </v-navigation-drawer>
-    <v-app-bar height="64" flat border>
-      <v-app-bar-nav-icon @click="drawer = !drawer" />
-      <v-toolbar-title>{{ pageTitle }}</v-toolbar-title>
+    <v-app-bar height="64" flat class="workspace-topbar">
+      <v-app-bar-nav-icon
+        class="workspace-menu-toggle"
+        :aria-label="drawer ? '收起菜单' : '展开菜单'"
+        :aria-expanded="drawer"
+        aria-controls="workspace-navigation"
+        @click="drawer = !drawer"
+      />
+      <v-toolbar-title class="workspace-page-title">{{ pageTitle }}</v-toolbar-title>
       <v-spacer />
-      <v-btn v-if="pwa.updateReady" variant="text" @click="pwa.showUpdate = true">有更新</v-btn>
-      <v-btn v-if="pwa.canInstall" :loading="pwa.installing" variant="text" @click="pwa.install">
+      <v-btn v-if="pwa.updateReady" color="primary" variant="text" @click="pwa.showUpdate = true">
+        有更新
+      </v-btn>
+      <v-btn
+        v-if="pwa.canInstall"
+        color="primary"
+        :loading="pwa.installing"
+        variant="text"
+        @click="pwa.install"
+      >
         安装应用
       </v-btn>
     </v-app-bar>

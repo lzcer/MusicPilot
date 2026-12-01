@@ -15,10 +15,14 @@ const {
 </script>
 
 <template>
-  <v-dialog v-model="mediaManualDialog" max-width="760">
-    <v-card class="manual-organize-card" title="手动整理">
+  <v-dialog v-model="mediaManualDialog" max-width="760" scrollable>
+    <v-card class="manual-organize-card">
+      <v-card-title class="manual-organize-heading">手动整理</v-card-title>
       <v-card-text class="dialog-stack manual-organize-body">
-        <div class="manual-source-path">{{ manualOrganizeTarget?.source_path || '-' }}</div>
+        <div class="manual-source-path">
+          <span class="manual-source-label">源文件路径</span>
+          {{ manualOrganizeTarget?.source_path || '-' }}
+        </div>
         <div class="manual-search-row">
           <v-text-field
             v-model="manualMetadataSearchQuery"
@@ -78,10 +82,59 @@ const {
         <v-btn variant="text" :disabled="mediaManualSubmitting" @click="mediaManualDialog = false">
           取消
         </v-btn>
-        <v-btn color="primary" :loading="mediaManualSubmitting" @click="confirmManualOrganize">
+        <v-btn color="primary" variant="flat" :loading="mediaManualSubmitting" @click="confirmManualOrganize">
           确认整理
         </v-btn>
       </v-card-actions>
     </v-card>
   </v-dialog>
 </template>
+
+<style scoped>
+.manual-organize-heading {
+  padding: 20px 24px;
+  border-bottom: 1px solid var(--mp-border);
+  font-size: 18px;
+}
+.manual-organize-body {
+  gap: 20px;
+}
+.manual-source-path {
+  flex-shrink: 0;
+  max-height: 120px;
+  overflow-y: auto;
+  padding: 14px 16px;
+  border: 1px solid var(--mp-border);
+  border-radius: 12px;
+  background: var(--mp-surface-soft);
+  color: var(--mp-text-muted);
+}
+.manual-source-label {
+  display: block;
+  margin-bottom: 6px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.manual-metadata-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.manual-organize-actions {
+  padding: 16px 20px;
+  border-color: var(--mp-border);
+}
+@media (max-width: 600px) {
+  .manual-organize-heading {
+    padding: 18px 16px;
+  }
+  .manual-organize-card.v-card > .manual-organize-body.v-card-text {
+    padding: 16px;
+  }
+  .manual-search-input {
+    min-width: 0;
+    flex-basis: 100%;
+  }
+  .manual-metadata-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+</style>

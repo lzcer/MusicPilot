@@ -10,8 +10,14 @@ const {
 </script>
 
 <template>
-  <v-dialog v-model="playlistTrackEditDialog" max-width="620">
-    <v-card title="编辑歌单条目">
+  <v-dialog
+    v-model="playlistTrackEditDialog"
+    max-width="620"
+    scrollable
+    class="playlist-dialog"
+  >
+    <v-card class="playlist-dialog-card">
+      <v-card-title class="playlist-dialog-heading">编辑歌单条目</v-card-title>
       <v-card-text class="dialog-stack">
         <v-text-field
           v-model="playlistTrackEditForm.title"
@@ -33,6 +39,7 @@ const {
         </v-btn>
         <v-btn
           color="primary"
+          variant="flat"
           :loading="playlistTrackEditSaving"
           :disabled="!playlistTrackEditForm.title.trim()"
           @click="savePlaylistTrackEdit"
@@ -43,3 +50,5 @@ const {
     </v-card>
   </v-dialog>
 </template>
+
+<style scoped src="../styles/playlist-dialog.css"></style>

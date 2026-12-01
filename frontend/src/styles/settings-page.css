@@ -1,0 +1,232 @@
+.settings-page {
+  gap: 24px;
+}
+.settings-heading h1 {
+  margin: 0;
+  font-size: 26px;
+  font-weight: 700;
+  letter-spacing: -0.6px;
+}
+.settings-tabs {
+  border: 1px solid var(--mp-border);
+  border-radius: 12px;
+  background: rgb(var(--v-theme-surface));
+}
+.settings-tabs :deep(.v-tab) {
+  min-width: 100px;
+}
+.settings-tabs :deep(.v-tab--selected) {
+  background: var(--mp-primary-soft);
+}
+.settings-window {
+  overflow: visible;
+  min-width: 0;
+}
+.settings-section-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.settings-section-toolbar h2 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 650;
+}
+.settings-window .card-grid {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
+  gap: 20px;
+}
+.config-card {
+  min-width: 0;
+}
+.config-card:hover {
+  border-color: #c4d5f5;
+  box-shadow: 0 4px 16px rgb(32 44 64 / 5%);
+}
+.config-card-menu-open {
+  z-index: 50;
+}
+.config-card-title {
+  padding: 20px 20px 12px;
+  gap: 12px;
+}
+.settings-config-name {
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  font-size: 16px;
+  line-height: 1.6;
+}
+.settings-config-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 42px;
+  height: 42px;
+  border-radius: 12px;
+  background: var(--mp-primary-soft);
+  color: rgb(var(--v-theme-primary));
+}
+.config-card-menu {
+  flex-shrink: 0;
+}
+.config-card-menu-panel {
+  border: 1px solid var(--mp-border);
+  min-width: 88px;
+  padding: 4px 0;
+  box-shadow: 0 8px 24px rgb(32 44 64 / 10%) !important;
+}
+.config-card-menu-item {
+  padding: 10px 16px;
+}
+.config-card > .v-card-text {
+  padding: 4px 20px 20px;
+  line-height: 1.7;
+}
+.config-card .muted {
+  color: var(--mp-text-muted);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+  word-break: normal;
+}
+.config-card .v-chip {
+  margin-right: 6px;
+  margin-bottom: 8px;
+}
+.downloader-endpoint {
+  margin-bottom: 10px;
+  color: rgb(var(--v-theme-primary));
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.settings-card {
+  max-width: none;
+  min-width: 0;
+}
+.settings-card > .v-card-title {
+  padding: 20px 24px;
+  font-size: 17px;
+  border-bottom: 1px solid var(--mp-border);
+  white-space: normal;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.settings-card > .v-card-text {
+  padding: 24px;
+}
+.settings-card > .v-card-actions {
+  padding: 14px 24px;
+  border-top: 1px solid var(--mp-border);
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.settings-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px 24px;
+}
+.settings-grid > * {
+  min-width: 0;
+}
+.settings-checks {
+  padding: 16px;
+  margin: 20px 0;
+  background: var(--mp-surface-soft);
+  border: 1px solid var(--mp-border);
+  border-radius: 12px;
+}
+.settings-checks-label {
+  color: var(--mp-text-muted);
+}
+.settings-checks-row {
+  gap: 4px 16px;
+}
+.scraping-mode-description {
+  color: var(--mp-text-muted);
+  line-height: 1.7;
+}
+.settings-users-table :deep(table) {
+  min-width: 620px;
+}
+.settings-users-table :deep(td) {
+  padding-block: 14px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+.settings-users-table .muted {
+  margin-bottom: 0;
+  margin-top: 4px;
+  font-size: 12px;
+}
+.settings-users-actions {
+  width: 100px;
+  right: 0;
+}
+.settings-users-table :deep(th.sticky-action-col) {
+  background: var(--mp-surface-soft);
+}
+.settings-users-table :deep(.sticky-action-col) {
+  padding-inline: 8px;
+}
+.about-info-list {
+  max-width: none;
+  gap: 20px;
+}
+.about-info-row {
+  border-color: var(--mp-border);
+  padding-bottom: 20px;
+  font-size: 14px;
+}
+.about-info-row > span {
+  color: var(--mp-text-muted);
+}
+.settings-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  min-height: 220px;
+  margin-top: 20px;
+  color: var(--mp-text-muted);
+  font-size: 13px;
+}
+@media (max-width: 600px) {
+  .settings-page {
+    gap: 20px;
+  }
+  .settings-tabs :deep(.v-tab) {
+    min-width: 90px;
+  }
+  .settings-card > .v-card-title {
+    padding: 18px 16px;
+  }
+  .settings-card > .v-card-text {
+    padding: 20px 16px;
+  }
+  .settings-card > .v-card-actions {
+    padding: 12px 16px;
+  }
+  .settings-grid {
+    grid-template-columns: 1fr;
+    gap: 12px;
+  }
+  .settings-checks {
+    padding: 12px;
+  }
+  .settings-checks-row {
+    gap: 4px 12px;
+  }
+  .settings-users-actions {
+    width: 88px;
+  }
+  .settings-users-table :deep(.sticky-action-col) {
+    padding-inline: 4px;
+  }
+  .about-info-row {
+    grid-template-columns: 1fr;
+    gap: 8px;
+  }
+}

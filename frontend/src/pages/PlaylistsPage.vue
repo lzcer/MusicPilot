@@ -22,23 +22,38 @@ const {
 </script>
 
 <template>
-  <section class="page-stack">
-    <div class="toolbar-row">
-      <v-btn color="primary" prepend-icon="mdi-plus" @click="openPlaylistImportDialog">
-        新增
-      </v-btn>
-      <v-btn
-        prepend-icon="mdi-refresh"
-        variant="tonal"
-        :loading="playlistLoading"
-        @click="refreshData(loadPlaylists)"
-      >
-        刷新
-      </v-btn>
-    </div>
-    <v-card>
+  <section class="page-stack playlists-page">
+    <header class="playlists-heading">
+      <div class="playlists-heading-title">
+        <h1>歌单</h1>
+        <span>{{ playlists.length }} 个歌单</span>
+      </div>
+      <div class="playlists-heading-actions">
+        <v-btn
+          color="primary"
+          prepend-icon="mdi-plus"
+          @click="openPlaylistImportDialog"
+        >
+          新增
+        </v-btn>
+        <v-btn
+          prepend-icon="mdi-refresh"
+          color="primary"
+          variant="tonal"
+          :loading="playlistLoading"
+          @click="refreshData(loadPlaylists)"
+        >
+          刷新
+        </v-btn>
+      </div>
+    </header>
+    <v-card class="playlists-panel">
       <v-progress-linear v-if="playlistLoading" indeterminate color="primary" />
-      <v-table class="playlist-table fixed-table">
+      <div v-if="!playlists.length" class="playlists-empty">
+        <v-icon icon="mdi-playlist-music" size="36" />
+        <span>{{ playlistLoading ? '正在加载歌单' : '暂无歌单' }}</span>
+      </div>
+      <v-table v-else class="playlist-table fixed-table">
         <thead>
           <tr>
             <th class="playlist-name-col">歌单</th>
@@ -54,9 +69,6 @@ const {
           </tr>
         </thead>
         <tbody>
-          <tr v-if="!playlists.length">
-            <td colspan="10" class="empty-cell">暂无歌单</td>
-          </tr>
           <tr v-for="playlist in playlists" :key="playlist.id">
             <td>
               <div class="playlist-title-cell">
@@ -67,15 +79,30 @@ const {
                   class="playlist-cover"
                   loading="lazy"
                 />
+                <div
+                  v-else
+                  class="playlist-cover playlist-artwork-placeholder"
+                  aria-hidden="true"
+                >
+                  <v-icon icon="mdi-playlist-music" size="26" />
+                </div>
                 <div class="playlist-title-text">
-                  <div class="truncate-text" :title="playlist.name">{{ playlist.name }}</div>
-                  <div class="muted truncate-text" :title="playlist.owner_name || '-'">
+                  <div class="truncate-text" :title="playlist.name">
+                    {{ playlist.name }}
+                  </div>
+                  <div
+                    class="muted truncate-text"
+                    :title="playlist.owner_name || '-'"
+                  >
                     {{ playlist.owner_name || '-' }}
                   </div>
                 </div>
               </div>
             </td>
-            <td class="truncate-cell" :title="playlistPlatformLabel(playlist.platform)">
+            <td
+              class="truncate-cell"
+              :title="playlistPlatformLabel(playlist.platform)"
+            >
               {{ playlistPlatformLabel(playlist.platform) }}
             </td>
             <td>{{ playlist.track_count }}</td>
@@ -84,56 +111,70 @@ const {
             <td>{{ playlist.submitted_count }}</td>
             <td>{{ playlist.failed_count }}</td>
             <td>
-              <v-chip :color="playlistStatusColor(playlist.status)" size="small" variant="tonal">
+              <v-chip
+                :color="playlistStatusColor(playlist.status)"
+                size="small"
+                variant="tonal"
+              >
                 {{ playlistStatusText(playlist.status) }}
               </v-chip>
             </td>
-            <td class="truncate-cell" :title="formatOptionalTime(playlist.last_synced_at)">
+            <td
+              class="truncate-cell"
+              :title="formatOptionalTime(playlist.last_synced_at)"
+            >
               {{ formatOptionalTime(playlist.last_synced_at) }}
             </td>
             <td class="sticky-action-col playlist-action-col">
-              <v-btn
-                icon="mdi-eye-outline"
-                color="primary"
-                variant="text"
-                size="small"
-                title="查看"
-                @click="viewPlaylist(playlist)"
-              />
-              <v-btn
-                icon="mdi-sync"
-                color="primary"
-                variant="text"
-                size="small"
-                title="同步来源"
-                @click="syncPlaylist(playlist)"
-              />
-              <v-btn
-                icon="mdi-playlist-check"
-                color="primary"
-                variant="text"
-                size="small"
-                title="同步到音乐库"
-                :loading="isPlaylistSyncingToLibrary(playlist.id)"
-                @click="openPlaylistLibrarySyncDialog(playlist)"
-              />
-              <v-btn
-                icon="mdi-download"
-                color="primary"
-                variant="text"
-                size="small"
-                title="下载"
-                :loading="playlistDownloading"
-                @click="downloadPlaylist(playlist)"
-              />
-              <v-btn
-                icon="mdi-delete-outline"
-                color="error"
-                variant="text"
-                size="small"
-                title="删除"
-                @click="openDeletePlaylist(playlist)"
-              />
+              <div class="playlist-row-actions">
+                <v-btn
+                  icon="mdi-eye-outline"
+                  color="primary"
+                  variant="text"
+                  size="small"
+                  title="查看"
+                  :aria-label="`查看 ${playlist.name}`"
+                  @click="viewPlaylist(playlist)"
+                />
+                <v-btn
+                  icon="mdi-sync"
+                  color="primary"
+                  variant="text"
+                  size="small"
+                  title="同步来源"
+                  :aria-label="`同步来源 ${playlist.name}`"
+                  @click="syncPlaylist(playlist)"
+                />
+                <v-btn
+                  icon="mdi-playlist-check"
+                  color="primary"
+                  variant="text"
+                  size="small"
+                  title="同步到音乐库"
+                  :aria-label="`同步到音乐库 ${playlist.name}`"
+                  :loading="isPlaylistSyncingToLibrary(playlist.id)"
+                  @click="openPlaylistLibrarySyncDialog(playlist)"
+                />
+                <v-btn
+                  icon="mdi-download"
+                  color="primary"
+                  variant="text"
+                  size="small"
+                  title="下载"
+                  :aria-label="`下载 ${playlist.name}`"
+                  :loading="playlistDownloading"
+                  @click="downloadPlaylist(playlist)"
+                />
+                <v-btn
+                  icon="mdi-delete-outline"
+                  color="error"
+                  variant="text"
+                  size="small"
+                  title="删除"
+                  :aria-label="`删除 ${playlist.name}`"
+                  @click="openDeletePlaylist(playlist)"
+                />
+              </div>
             </td>
           </tr>
         </tbody>
@@ -141,3 +182,130 @@ const {
     </v-card>
   </section>
 </template>
+
+<style scoped>
+.playlists-page {
+  gap: 24px;
+}
+.playlists-heading,
+.playlists-heading-title,
+.playlists-heading-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.playlists-heading {
+  justify-content: space-between;
+  gap: 20px;
+}
+.playlists-heading-title {
+  flex-wrap: wrap;
+}
+.playlists-heading h1 {
+  margin: 0;
+  font-size: 26px;
+  font-weight: 700;
+  letter-spacing: -0.6px;
+  line-height: 1.3;
+}
+.playlists-heading-title > span {
+  color: var(--mp-text-muted);
+  font-size: 13px;
+}
+.playlists-panel {
+  min-width: 0;
+}
+.playlist-table {
+  --v-table-row-height: 80px;
+}
+.playlist-table :deep(th) {
+  color: var(--mp-text-muted);
+  font-size: 12px;
+}
+.playlist-table :deep(td) {
+  height: 80px;
+  font-size: 13px;
+}
+.playlist-table :deep(tbody tr:hover td) {
+  background: #f8faff;
+}
+.playlist-table :deep(th.sticky-action-col) {
+  background: var(--mp-surface-soft);
+}
+.playlist-table :deep(.sticky-action-col) {
+  padding-inline: 16px;
+  box-shadow: -1px 0 0 var(--mp-border);
+}
+.playlist-title-cell {
+  gap: 14px;
+}
+.playlist-cover {
+  width: 48px;
+  height: 48px;
+  flex: 0 0 48px;
+  border-radius: 10px;
+}
+.playlist-artwork-placeholder {
+  display: grid;
+  place-items: center;
+  background: var(--mp-primary-soft);
+  color: rgb(var(--v-theme-primary));
+}
+.playlist-title-text > :first-child {
+  font-weight: 600;
+}
+.playlist-title-text > .muted {
+  margin-top: 4px;
+  color: var(--mp-text-muted);
+  font-size: 12px;
+}
+.playlist-row-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+}
+.playlist-action-col {
+  width: 240px;
+  min-width: 240px;
+}
+.playlists-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  min-height: 260px;
+  padding: 24px;
+  color: var(--mp-text-muted);
+  font-size: 13px;
+}
+@media (max-width: 600px) {
+  .playlists-page {
+    gap: 20px;
+  }
+  .playlists-heading {
+    flex-wrap: wrap;
+    gap: 16px;
+  }
+  .playlists-heading-title {
+    flex: 1 1 100%;
+  }
+  .playlist-action-col {
+    width: 120px;
+    min-width: 120px;
+  }
+  .playlist-table :deep(.sticky-action-col) {
+    padding-inline: 12px;
+  }
+  .playlist-row-actions {
+    display: grid;
+    grid-template-columns: repeat(3, 30px);
+    gap: 2px;
+  }
+  .playlist-row-actions .v-btn {
+    width: 30px;
+    height: 30px;
+  }
+}
+</style>

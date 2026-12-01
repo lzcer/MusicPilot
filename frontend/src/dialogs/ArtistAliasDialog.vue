@@ -5,8 +5,14 @@ const { artistAliasDialog, artistAliasForm, saveArtistAlias } = useWorkspace()
 </script>
 
 <template>
-  <v-dialog v-model="artistAliasDialog" max-width="460">
-    <v-card title="添加别名">
+  <v-dialog
+    v-model="artistAliasDialog"
+    max-width="460"
+    scrollable
+    class="artist-dialog"
+  >
+    <v-card class="artist-dialog-card">
+      <v-card-title class="artist-dialog-heading">添加别名</v-card-title>
       <v-card-text class="dialog-stack">
         <v-text-field
           v-model="artistAliasForm.alias"
@@ -19,10 +25,17 @@ const { artistAliasDialog, artistAliasForm, saveArtistAlias } = useWorkspace()
       <v-card-actions>
         <v-spacer />
         <v-btn variant="text" @click="artistAliasDialog = false">取消</v-btn>
-        <v-btn color="primary" :disabled="!artistAliasForm.alias.trim()" @click="saveArtistAlias">
+        <v-btn
+          color="primary"
+          variant="flat"
+          :disabled="!artistAliasForm.alias.trim()"
+          @click="saveArtistAlias"
+        >
           保存
         </v-btn>
       </v-card-actions>
     </v-card>
   </v-dialog>
 </template>
+
+<style scoped src="../styles/artist-dialog.css"></style>

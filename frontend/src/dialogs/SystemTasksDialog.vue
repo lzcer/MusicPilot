@@ -34,9 +34,10 @@ const {
         <div class="toolbar-row mb-4">
           <v-btn
             prepend-icon="mdi-refresh"
+            color="primary"
             variant="tonal"
             :loading="systemTasksLoading"
-            @click="loadSystemTasks"
+            @click="loadSystemTasks()"
           >
             刷新
           </v-btn>
@@ -77,7 +78,9 @@ const {
           </thead>
           <tbody>
             <tr v-if="!systemTasks.length">
-              <td colspan="10" class="empty-cell">暂无队列任务</td>
+              <td colspan="10" class="empty-cell" role="status">
+                {{ systemTasksLoading ? '正在加载队列任务' : '暂无队列任务' }}
+              </td>
             </tr>
             <tr v-for="task in systemTasks" :key="task.id">
               <td class="select-cell">

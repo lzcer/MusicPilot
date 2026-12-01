@@ -6,8 +6,8 @@ const { musicPlatformDialog, musicPlatformConnecting, musicPlatformForm, connect
 </script>
 
 <template>
-  <v-dialog v-model="musicPlatformDialog" max-width="620">
-    <v-card title="关联音乐平台">
+  <v-dialog v-model="musicPlatformDialog" max-width="620" scrollable>
+    <v-card class="mp-dialog-card" title="关联音乐平台">
       <v-card-text class="dialog-stack">
         <v-select
           v-model="musicPlatformForm.platform"
@@ -20,7 +20,10 @@ const { musicPlatformDialog, musicPlatformConnecting, musicPlatformForm, connect
           label="Client Secret"
           type="password"
         />
-        <v-text-field v-model="musicPlatformForm.redirect_uri" label="Redirect URI" />
+        <v-text-field
+          v-model="musicPlatformForm.redirect_uri"
+          label="Redirect URI"
+        />
       </v-card-text>
       <v-card-actions>
         <v-spacer />
@@ -31,10 +34,17 @@ const { musicPlatformDialog, musicPlatformConnecting, musicPlatformForm, connect
         >
           取消
         </v-btn>
-        <v-btn color="primary" :loading="musicPlatformConnecting" @click="connectMusicPlatform">
+        <v-btn
+          color="primary"
+          :loading="musicPlatformConnecting"
+          @click="connectMusicPlatform"
+          variant="flat"
+        >
           下一步
         </v-btn>
       </v-card-actions>
     </v-card>
   </v-dialog>
 </template>
+
+<style scoped src="../styles/management-dialog.css"></style>

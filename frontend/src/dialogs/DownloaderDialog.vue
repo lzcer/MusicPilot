@@ -14,8 +14,19 @@ const {
 </script>
 
 <template>
-  <v-dialog v-model="downloaderDialog" max-width="560">
-    <v-card :title="editingDownloaderId ? '编辑下载器' : '新增下载器'">
+  <v-dialog v-model="downloaderDialog" max-width="560" scrollable>
+    <v-card class="mp-dialog-card">
+      <v-card-title class="mp-dialog-heading"
+        ><span>{{ editingDownloaderId ? '编辑下载器' : '新增下载器' }}</span
+        ><v-switch
+          class="mp-dialog-enabled"
+          density="compact"
+          inset
+          v-model="downloaderForm.enabled"
+          color="primary"
+          label="启用"
+          hide-details
+      /></v-card-title>
       <v-card-text class="dialog-stack">
         <v-select
           v-model="downloaderForm.type"
@@ -76,14 +87,23 @@ const {
           label="设为默认"
           hide-details
         />
-        <v-switch v-model="downloaderForm.enabled" color="primary" label="启用" hide-details />
       </v-card-text>
       <v-card-actions>
         <v-spacer />
         <v-btn variant="text" @click="downloaderDialog = false">取消</v-btn>
-        <v-btn :loading="downloaderTesting" variant="tonal" @click="testDownloader">测试</v-btn>
-        <v-btn color="primary" @click="saveDownloader">保存</v-btn>
+        <v-btn
+          :loading="downloaderTesting"
+          color="primary"
+          variant="tonal"
+          @click="testDownloader"
+          >测试</v-btn
+        >
+        <v-btn color="primary" @click="saveDownloader" variant="flat"
+          >保存</v-btn
+        >
       </v-card-actions>
     </v-card>
   </v-dialog>
 </template>
+
+<style scoped src="../styles/management-dialog.css"></style>

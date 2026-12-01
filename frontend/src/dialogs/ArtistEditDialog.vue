@@ -5,8 +5,14 @@ const { artistEditDialog, artistEditSaving, artistEditForm, saveArtistEdit } = u
 </script>
 
 <template>
-  <v-dialog v-model="artistEditDialog" max-width="560">
-    <v-card title="编辑歌手">
+  <v-dialog
+    v-model="artistEditDialog"
+    max-width="560"
+    scrollable
+    class="artist-dialog"
+  >
+    <v-card class="artist-dialog-card">
+      <v-card-title class="artist-dialog-heading">编辑歌手</v-card-title>
       <v-card-text class="dialog-stack">
         <v-text-field
           v-model="artistEditForm.name"
@@ -24,11 +30,16 @@ const { artistEditDialog, artistEditSaving, artistEditForm, saveArtistEdit } = u
       </v-card-text>
       <v-card-actions>
         <v-spacer />
-        <v-btn variant="text" :disabled="artistEditSaving" @click="artistEditDialog = false">
+        <v-btn
+          variant="text"
+          :disabled="artistEditSaving"
+          @click="artistEditDialog = false"
+        >
           取消
         </v-btn>
         <v-btn
           color="primary"
+          variant="flat"
           :disabled="!artistEditForm.name.trim()"
           :loading="artistEditSaving"
           @click="saveArtistEdit"
@@ -39,3 +50,5 @@ const { artistEditDialog, artistEditSaving, artistEditForm, saveArtistEdit } = u
     </v-card>
   </v-dialog>
 </template>
+
+<style scoped src="../styles/artist-dialog.css"></style>

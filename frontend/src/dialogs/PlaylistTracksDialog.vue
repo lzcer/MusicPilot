@@ -38,63 +38,71 @@ const {
 </script>
 
 <template>
-  <v-dialog v-model="playlistTracksDialog" max-width="980">
-    <v-card>
-      <v-card-title class="d-flex align-center ga-2">
-        <span class="text-truncate">{{
+  <v-dialog
+    v-model="playlistTracksDialog"
+    max-width="1100"
+    scrollable
+    class="playlist-dialog"
+  >
+    <v-card class="playlist-dialog-card playlist-tracks-card">
+      <v-card-title class="playlist-dialog-heading playlist-tracks-heading">
+        <span class="playlist-tracks-title" :title="selectedPlaylist?.name">{{
           selectedPlaylist ? selectedPlaylist.name : '歌单明细'
         }}</span>
-        <v-spacer />
-        <v-menu>
-          <template #activator="{ props }">
-            <v-btn
-              v-bind="props"
-              prepend-icon="mdi-plus"
-              variant="tonal"
-              size="small"
-              :disabled="!selectedPlaylist"
-            >
-              添加
-            </v-btn>
-          </template>
-          <v-list density="compact">
-            <v-list-item
-              prepend-icon="mdi-music-circle-outline"
-              title="从音乐库添加"
-              @click="openPlaylistAddDialog('library')"
-            />
-            <v-list-item
-              prepend-icon="mdi-web"
-              title="从网络添加"
-              @click="openPlaylistAddDialog('network')"
-            />
-          </v-list>
-        </v-menu>
-        <v-btn
-          prepend-icon="mdi-download-multiple"
-          variant="tonal"
-          size="small"
-          title="下载本页"
-          :loading="playlistPageDownloading"
-          :disabled="
-            !selectedPlaylist ||
-            playlistTrackLoading ||
-            playlistPageDownloading ||
-            !downloadablePlaylistTracks.length
-          "
-          @click="downloadPlaylistTrackPage"
-        >
-          下载本页
-        </v-btn>
-        <v-btn
-          icon="mdi-refresh"
-          variant="text"
-          size="small"
-          title="刷新"
-          :loading="playlistTrackLoading"
-          :disabled="!selectedPlaylist"
-          @click="selectedPlaylist && loadPlaylistTracks(selectedPlaylist)"
-        />
+        <div class="playlist-tracks-actions">
+          <v-menu>
+            <template #activator="{ props }">
+              <v-btn
+                v-bind="props"
+                prepend-icon="mdi-plus"
+                color="primary"
+                variant="tonal"
+                size="small"
+                :disabled="!selectedPlaylist"
+              >
+                添加
+              </v-btn>
+            </template>
+            <v-list density="compact">
+              <v-list-item
+                prepend-icon="mdi-music-circle-outline"
+                title="从音乐库添加"
+                @click="openPlaylistAddDialog('library')"
+              />
+              <v-list-item
+                prepend-icon="mdi-web"
+                title="从网络添加"
+                @click="openPlaylistAddDialog('network')"
+              />
+            </v-list>
+          </v-menu>
+          <v-btn
+            prepend-icon="mdi-download-multiple"
+            color="primary"
+            variant="tonal"
+            size="small"
+            title="下载本页"
+            :loading="playlistPageDownloading"
+            :disabled="
+              !selectedPlaylist ||
+              playlistTrackLoading ||
+              playlistPageDownloading ||
+              !downloadablePlaylistTracks.length
+            "
+            @click="downloadPlaylistTrackPage"
+          >
+            下载本页
+          </v-btn>
+          <v-btn
+            icon="mdi-refresh" color="primary"
+            variant="text"
+            size="small"
+            title="刷新"
+            :loading="playlistTrackLoading"
+            :disabled="!selectedPlaylist"
+            @click="selectedPlaylist && loadPlaylistTracks(selectedPlaylist)"
+          />
+        </div>
       </v-card-title>
       <v-card-text>
         <div class="toolbar-row dialog-filter-row">
@@ -134,7 +142,12 @@ const {
             hide-details
             @update:model-value="applyPlaylistTrackFilters"
           />
-          <v-btn prepend-icon="mdi-magnify" variant="tonal" @click="applyPlaylistTrackFilters">
+          <v-btn
+            prepend-icon="mdi-magnify"
+            color="primary"
+            variant="flat"
+            @click="applyPlaylistTrackFilters"
+          >
             查询
           </v-btn>
         </div>
@@ -156,8 +169,25 @@ const {
             </v-btn>
           </div>
         </v-alert>
-        <v-progress-linear v-if="playlistTrackLoading" indeterminate color="primary" />
-        <ScrollableTable class="playlist-track-table fixed-table" :min-width="1180">
+        <v-progress-linear
+          v-if="playlistTrackLoading"
+          indeterminate
+          color="primary"
+        />
+        <div
+          v-if="!playlistTracks.length && !playlistTrackLoading"
+          class="playlist-tracks-empty"
+        >
+          <v-icon icon="mdi-music-note" size="32" />
+          <span>{{
+            locatedPlaylistTrackId === null ? '暂无歌曲' : '该曲目已不在歌单中'
+          }}</span>
+        </div>
+        <ScrollableTable
+          v-else
+          class="playlist-track-table fixed-table"
+          :min-width="1180"
+        >
           <thead>
             <tr>
               <th class="track-position-col">#</th>
@@ -171,11 +201,6 @@ const {
             </tr>
           </thead>
           <tbody>
-            <tr v-if="!playlistTracks.length && !playlistTrackLoading">
-              <td colspan="8" class="empty-cell">
-                {{ locatedPlaylistTrackId === null ? '暂无歌曲' : '该曲目已不在歌单中' }}
-              </td>
-            </tr>
             <tr v-for="track in playlistTracks" :key="track.id">
               <td>{{ track.position }}</td>
               <td><TruncatedTableCell :value="track.title" /></td>
@@ -239,9 +264,12 @@ const {
             :length="playlistTrackPageLength"
             density="comfortable"
             total-visible="7"
-            @update:model-value="selectedPlaylist && loadPlaylistTracks(selectedPlaylist)"
+            @update:model-value="
+              selectedPlaylist && loadPlaylistTracks(selectedPlaylist)
+            "
           />
-          <v-chip color="secondary" variant="tonal">共 {{ playlistTrackTotal }} 首</v-chip>
+          <v-chip variant="outlined" class="mp-info-badge">共 {{ playlistTrackTotal }} 首</v-chip
+          >
         </div>
       </v-card-text>
       <v-card-actions>
@@ -251,3 +279,107 @@ const {
     </v-card>
   </v-dialog>
 </template>
+
+<style scoped src="../styles/playlist-dialog.css"></style>
+<style scoped>
+.playlist-tracks-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+.playlist-tracks-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.playlist-tracks-actions {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  gap: 8px;
+}
+.playlist-tracks-card .dialog-filter-row {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr)) auto;
+}
+.playlist-tracks-card .dialog-filter-row > .v-input {
+  min-width: 0;
+}
+.playlist-track-table :deep(td) {
+  height: 56px;
+}
+.playlist-track-table :deep(tbody tr:hover td) {
+  background: #f8faff;
+}
+.playlist-tracks-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  min-height: 180px;
+  color: var(--mp-text-muted);
+  font-size: 13px;
+}
+@media (max-width: 800px) {
+  .playlist-tracks-heading {
+    flex-wrap: wrap;
+  }
+  .playlist-tracks-title {
+    flex-basis: 100%;
+  }
+  .playlist-tracks-card .dialog-filter-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 600px) {
+  .playlist-tracks-card .dialog-filter-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .playlist-tracks-card .dialog-filter-row > .v-btn {
+    grid-column: 1 / -1;
+  }
+  .playlist-tracks-actions {
+    gap: 6px;
+  }
+  .playlist-track-table :deep(.track-position-col) {
+    width: 28px;
+  }
+  .playlist-track-table :deep(.track-title-col) {
+    width: 394px;
+  }
+  .playlist-track-table :deep(th:first-child),
+  .playlist-track-table :deep(td:first-child),
+  .playlist-track-table :deep(th:nth-child(2)),
+  .playlist-track-table :deep(td:nth-child(2)) {
+    padding-inline: 6px;
+  }
+  .playlist-track-table :deep(.sticky-track-library-col) {
+    width: 40px;
+    right: 128px;
+    padding-inline: 2px;
+  }
+  .playlist-track-table :deep(.sticky-track-status-col) {
+    width: 64px;
+    right: 64px;
+    padding-inline: 2px;
+  }
+  .playlist-track-table :deep(.sticky-track-download-col) {
+    width: 64px;
+    padding-inline: 2px;
+  }
+  .playlist-track-table :deep(.sticky-track-download-col .v-btn) {
+    width: 28px;
+    height: 32px;
+  }
+  .playlist-track-table :deep(.v-chip) {
+    padding-inline: 6px;
+    font-size: 11px;
+  }
+  .playlist-track-table :deep(th.sticky-track-col) {
+    font-size: 11px;
+  }
+}
+</style>

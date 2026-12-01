@@ -11,15 +11,22 @@ const {
 </script>
 
 <template>
-  <v-dialog v-model="mediaDeleteDialog" max-width="520">
-    <v-card title="确认删除">
-      <v-card-text> 请选择{{ pendingMediaDeleteLabel || '整理记录' }}的删除方式。 </v-card-text>
+  <v-dialog v-model="mediaDeleteDialog" max-width="520" scrollable>
+    <v-card class="mp-dialog-card" title="确认删除">
+      <v-card-text>
+        请选择{{ pendingMediaDeleteLabel || '整理记录' }}的删除方式。
+      </v-card-text>
       <v-card-actions class="delete-action-buttons">
-        <v-btn variant="text" :disabled="mediaDeleting" @click="mediaDeleteDialog = false">
+        <v-btn
+          variant="text"
+          :disabled="mediaDeleting"
+          @click="mediaDeleteDialog = false"
+        >
           取消
         </v-btn>
         <v-spacer />
         <v-btn
+          color="primary"
           variant="tonal"
           :disabled="mediaDeleting"
           :loading="activeMediaDeleteMode === 'record_only'"
@@ -41,6 +48,7 @@ const {
           :disabled="mediaDeleting"
           :loading="activeMediaDeleteMode === 'all'"
           @click="requestDeleteMedia('all')"
+          variant="flat"
         >
           删除全部
         </v-btn>
@@ -48,3 +56,5 @@ const {
     </v-card>
   </v-dialog>
 </template>
+
+<style scoped src="../styles/management-dialog.css"></style>

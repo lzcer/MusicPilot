@@ -59,8 +59,14 @@ async function retrySettings() {
 </script>
 
 <template>
-  <section class="page-stack">
-    <v-tabs v-model="settingsTab" color="primary">
+  <section class="page-stack settings-page">
+    <header class="settings-heading"><h1>设置</h1></header>
+    <v-tabs
+      v-model="settingsTab"
+      color="primary"
+      class="settings-tabs"
+      show-arrows
+    >
       <v-tab value="downloaders">下载器</v-tab>
       <v-tab value="mediaServers">音乐库</v-tab>
       <v-tab value="notifiers">通知</v-tab>
@@ -69,36 +75,64 @@ async function retrySettings() {
     </v-tabs>
 
     <v-skeleton-loader v-if="settingsLoading" type="article" />
-    <v-alert v-else-if="settingsErrors[settingsTab]" type="error" variant="tonal">
+    <v-alert
+      v-else-if="settingsErrors[settingsTab]"
+      type="error"
+      variant="tonal"
+    >
       设置加载失败：{{ settingsErrors[settingsTab] }}
       <v-btn variant="text" @click="retrySettings">重新加载</v-btn>
     </v-alert>
     <v-window v-else v-model="settingsTab" class="settings-window">
       <v-window-item value="downloaders">
-        <div class="toolbar-row">
-          <v-btn color="primary" prepend-icon="mdi-plus" @click="openNewDownloaderDialog"
+        <div class="toolbar-row settings-section-toolbar">
+          <h2>下载器</h2>
+          <v-spacer />
+          <v-btn
+            color="primary"
+            prepend-icon="mdi-plus"
+            @click="openNewDownloaderDialog"
+            variant="flat"
             >新增下载器</v-btn
           >
         </div>
-        <div class="card-grid">
+        <v-card v-if="!downloaders.length" class="settings-empty"
+          ><v-icon icon="mdi-download" size="32" color="primary" /><span
+            >暂无下载器配置</span
+          ></v-card
+        >
+        <div v-else class="card-grid">
           <v-card
             v-for="downloader in downloaders"
             :key="downloader.id || downloader.base_url"
             class="config-card"
+            :class="{
+              'config-card-menu-open':
+                activeConfigMenu ===
+                configMenuKey('downloader', downloader.id || '')
+            }"
             @click="editDownloader(downloader)"
           >
             <v-card-title class="config-card-title d-flex align-center">
-              <span>{{ downloader.name }}</span>
+              <div class="settings-config-icon">
+                <v-icon icon="mdi-download" size="22" />
+              </div>
+              <span class="settings-config-name">{{ downloader.name }}</span>
               <v-spacer />
               <div v-if="downloader.id" class="config-card-menu" @click.stop>
                 <v-btn
                   icon="mdi-dots-vertical"
+                  color="primary"
+                  :aria-label="`${downloader.name} 的更多操作`"
                   size="small"
                   variant="text"
                   @click.stop="toggleConfigMenu('downloader', downloader.id)"
                 />
                 <v-card
-                  v-if="activeConfigMenu === configMenuKey('downloader', downloader.id)"
+                  v-if="
+                    activeConfigMenu ===
+                    configMenuKey('downloader', downloader.id)
+                  "
                   class="config-card-menu-panel"
                   elevation="0"
                   @click.stop
@@ -114,13 +148,21 @@ async function retrySettings() {
               </div>
             </v-card-title>
             <v-card-text>
-              <div class="muted">{{ downloader.base_url }}</div>
-              <div class="muted">{{ downloader.download_path || '未设置下载目录' }}</div>
-              <div class="muted">{{ downloader.local_path || '未设置本机对应目录' }}</div>
-              <v-chip v-if="downloader.is_default" color="success" size="small" variant="tonal"
+              <div class="downloader-endpoint">
+                {{ downloader.base_url }}
+              </div>
+              <v-chip
+                v-if="downloader.is_default"
+                color="success"
+                size="small"
+                variant="tonal"
                 >默认</v-chip
               >
-              <v-chip v-if="!downloader.enabled" color="warning" size="small" variant="tonal"
+              <v-chip
+                v-if="!downloader.enabled"
+                color="warning"
+                size="small"
+                variant="tonal"
                 >停用</v-chip
               >
             </v-card-text>
@@ -132,11 +174,18 @@ async function retrySettings() {
         <v-card class="settings-card">
           <v-card-title>音乐库配置</v-card-title>
           <v-card-text class="settings-grid">
-            <v-select v-model="mediaServerForm.type" :items="['navidrome']" label="类型" />
+            <v-select
+              v-model="mediaServerForm.type"
+              :items="['navidrome']"
+              label="类型"
+            />
             <v-text-field v-model="mediaServerForm.name" label="名称" />
             <v-text-field v-model="mediaServerForm.base_url" label="地址" />
             <v-text-field v-model="mediaServerForm.api_key" label="API Token" />
-            <v-text-field v-model="mediaServerForm.username" label="默认用户名" />
+            <v-text-field
+              v-model="mediaServerForm.username"
+              label="默认用户名"
+            />
             <v-text-field
               :model-value="mediaServerForm.password"
               label="默认用户密码"
@@ -156,10 +205,17 @@ async function retrySettings() {
           </v-card-text>
           <v-card-actions>
             <v-spacer />
-            <v-btn :loading="mediaServerTesting" variant="tonal" @click="testMediaServer">
+            <v-btn
+              :loading="mediaServerTesting"
+              color="primary"
+              variant="tonal"
+              @click="testMediaServer"
+            >
               测试
             </v-btn>
-            <v-btn color="primary" @click="saveMediaServer"> 保存 </v-btn>
+            <v-btn color="primary" @click="saveMediaServer" variant="flat">
+              保存
+            </v-btn>
           </v-card-actions>
         </v-card>
 
@@ -176,23 +232,32 @@ async function retrySettings() {
               新增用户
             </v-btn>
           </v-card-title>
-          <v-table>
+          <v-table class="settings-users-table fixed-table">
             <thead>
               <tr>
                 <th>用户名</th>
                 <th>状态</th>
                 <th>类型</th>
-                <th>操作</th>
+                <th class="sticky-action-col settings-users-actions">操作</th>
               </tr>
             </thead>
             <tbody>
               <tr v-if="!mediaServerUserAccounts.length">
-                <td colspan="4" class="empty-cell">保存音乐库配置后会生成默认用户</td>
+                <td colspan="4" class="empty-cell">
+                  保存音乐库配置后会生成默认用户
+                </td>
               </tr>
-              <tr v-for="server in mediaServerUserAccounts" :key="server.id || server.username">
+              <tr
+                v-for="server in mediaServerUserAccounts"
+                :key="server.id || server.username"
+              >
                 <td>
-                  <div class="font-weight-medium">{{ server.username || '-' }}</div>
-                  <div class="muted">{{ server.is_default ? '默认账号' : server.name }}</div>
+                  <div class="font-weight-medium">
+                    {{ server.username || '-' }}
+                  </div>
+                  <div class="muted">
+                    {{ server.is_default ? '默认账号' : server.name }}
+                  </div>
                 </td>
                 <td>
                   <v-chip
@@ -204,13 +269,18 @@ async function retrySettings() {
                   </v-chip>
                 </td>
                 <td>{{ server.type }}</td>
-                <td class="table-actions">
+                <td
+                  class="table-actions sticky-action-col settings-users-actions"
+                >
                   <v-btn
                     icon="mdi-pencil-outline"
+                    :aria-label="`编辑用户 ${server.username}`"
                     color="primary"
                     variant="text"
                     size="small"
-                    :title="server.is_default ? '默认账号请在上方编辑' : '编辑用户'"
+                    :title="
+                      server.is_default ? '默认账号请在上方编辑' : '编辑用户'
+                    "
                     :disabled="server.is_default"
                     @click="editMediaServerUser(server)"
                   />
@@ -220,6 +290,7 @@ async function retrySettings() {
                     variant="text"
                     size="small"
                     title="删除用户"
+                    :aria-label="`删除用户 ${server.username}`"
                     :disabled="server.is_default"
                     @click="openDeleteMediaServer(server)"
                   />
@@ -231,30 +302,53 @@ async function retrySettings() {
       </v-window-item>
 
       <v-window-item value="notifiers">
-        <div class="toolbar-row">
-          <v-btn color="primary" prepend-icon="mdi-plus" @click="openNewNotifierDialog"
+        <div class="toolbar-row settings-section-toolbar">
+          <h2>通知</h2>
+          <v-spacer />
+          <v-btn
+            color="primary"
+            prepend-icon="mdi-plus"
+            @click="openNewNotifierDialog"
+            variant="flat"
             >新增通知</v-btn
           >
         </div>
-        <div class="card-grid">
+        <v-card v-if="!notifiers.length" class="settings-empty"
+          ><v-icon icon="mdi-bell-outline" size="32" color="primary" /><span
+            >暂无通知配置</span
+          ></v-card
+        >
+        <div v-else class="card-grid">
           <v-card
             v-for="notifier in notifiers"
             :key="notifier.id || notifier.name"
             class="config-card"
+            :class="{
+              'config-card-menu-open':
+                activeConfigMenu ===
+                configMenuKey('notifier', notifier.id || '')
+            }"
             @click="editNotifier(notifier)"
           >
             <v-card-title class="config-card-title d-flex align-center">
-              <span>{{ notifier.name }}</span>
+              <div class="settings-config-icon">
+                <v-icon icon="mdi-bell-outline" size="22" />
+              </div>
+              <span class="settings-config-name">{{ notifier.name }}</span>
               <v-spacer />
               <div v-if="notifier.id" class="config-card-menu" @click.stop>
                 <v-btn
                   icon="mdi-dots-vertical"
+                  color="primary"
+                  :aria-label="`${notifier.name} 的更多操作`"
                   size="small"
                   variant="text"
                   @click.stop="toggleConfigMenu('notifier', notifier.id)"
                 />
                 <v-card
-                  v-if="activeConfigMenu === configMenuKey('notifier', notifier.id)"
+                  v-if="
+                    activeConfigMenu === configMenuKey('notifier', notifier.id)
+                  "
                   class="config-card-menu-panel"
                   elevation="0"
                   @click.stop
@@ -270,11 +364,21 @@ async function retrySettings() {
               </div>
             </v-card-title>
             <v-card-text>
-              <v-chip size="small" variant="tonal">{{ notifier.type }}</v-chip>
-              <v-chip v-if="notifier.use_proxy" color="warning" size="small" variant="tonal"
+              <v-chip size="small" variant="outlined" class="mp-info-badge">{{
+                notifier.type
+              }}</v-chip>
+              <v-chip
+                v-if="notifier.use_proxy"
+                color="primary"
+                size="small"
+                variant="tonal"
                 >代理</v-chip
               >
-              <v-chip v-if="!notifier.enabled" color="warning" size="small" variant="tonal"
+              <v-chip
+                v-if="!notifier.enabled"
+                color="warning"
+                size="small"
+                variant="tonal"
                 >停用</v-chip
               >
               <div class="muted">{{ notifier.chat_ids || '未指定会话' }}</div>
@@ -292,13 +396,26 @@ async function retrySettings() {
               label="代理地址"
               placeholder="127.0.0.1 或 http://127.0.0.1:7890"
             />
-            <v-text-field v-model.number="systemForm.proxy.port" label="端口" type="number" />
+            <v-text-field
+              v-model.number="systemForm.proxy.port"
+              label="端口"
+              type="number"
+            />
             <v-text-field v-model="systemForm.proxy.username" label="用户名" />
-            <v-text-field v-model="systemForm.proxy.password" label="密码" type="password" />
+            <v-text-field
+              v-model="systemForm.proxy.password"
+              label="密码"
+              type="password"
+            />
           </v-card-text>
           <v-card-actions>
             <v-spacer />
-            <v-btn color="primary" :loading="systemSaving" @click="saveSystemSettings">
+            <v-btn
+              color="primary"
+              :loading="systemSaving"
+              @click="saveSystemSettings"
+              variant="flat"
+            >
               保存网络设置
             </v-btn>
           </v-card-actions>
@@ -334,7 +451,9 @@ async function retrySettings() {
               <DirectoryPickerField
                 v-if="systemForm.scraping.mode !== 'source'"
                 v-model="systemForm.scraping.mapped_directory"
-                :label="systemForm.scraping.mode === 'copy' ? '复制目录' : '映射目录'"
+                :label="
+                  systemForm.scraping.mode === 'copy' ? '复制目录' : '映射目录'
+                "
               />
             </div>
 
@@ -456,7 +575,8 @@ async function retrySettings() {
                   </template>
                   <div class="settings-help-tip">
                     <div class="settings-help-tip-summary">
-                      控制刮削、重复文件和“已在库”判断是否严格区分歌曲版本（如 live、demo、feat）。
+                      控制刮削、重复文件和“已在库”判断是否严格区分歌曲版本（如
+                      live、demo、feat）。
                     </div>
                     <div class="track-version-control-tip-options">
                       <div class="track-version-control-tip-row">
@@ -516,7 +636,10 @@ async function retrySettings() {
                 class="scraping-mode-field"
               >
                 <v-text-field
-                  v-model.number="systemForm.scraping.directory_monitor_notification_delay_seconds"
+                  v-model.number="
+                    systemForm.scraping
+                      .directory_monitor_notification_delay_seconds
+                  "
                   label="通知延迟（秒）"
                   type="number"
                   min="1"
@@ -532,7 +655,9 @@ async function retrySettings() {
                 class="scraping-mode-field"
               >
                 <v-text-field
-                  v-model.number="systemForm.scraping.directory_monitor_poll_interval_seconds"
+                  v-model.number="
+                    systemForm.scraping.directory_monitor_poll_interval_seconds
+                  "
                   label="轮询间隔（秒）"
                   type="number"
                   min="30"
@@ -543,6 +668,7 @@ async function retrySettings() {
                   :loading="directoryMonitorActionLoading"
                   prepend-icon="mdi-radar"
                   size="small"
+                  color="primary"
                   variant="tonal"
                   @click="retryNativeDirectoryMonitor"
                 >
@@ -553,7 +679,12 @@ async function retrySettings() {
           </v-card-text>
           <v-card-actions>
             <v-spacer />
-            <v-btn color="primary" :loading="systemSaving" @click="saveSystemSettings">
+            <v-btn
+              color="primary"
+              :loading="systemSaving"
+              @click="saveSystemSettings"
+              variant="flat"
+            >
               保存刮削设置
             </v-btn>
           </v-card-actions>
@@ -593,7 +724,12 @@ async function retrySettings() {
           </v-card-text>
           <v-card-actions>
             <v-spacer />
-            <v-btn color="primary" :loading="systemSaving" @click="saveSystemSettings">
+            <v-btn
+              color="primary"
+              :loading="systemSaving"
+              @click="saveSystemSettings"
+              variant="flat"
+            >
               保存搜索设置
             </v-btn>
           </v-card-actions>
@@ -607,6 +743,7 @@ async function retrySettings() {
               prepend-icon="mdi-database-export-outline"
               :loading="databaseExporting"
               @click="exportDatabase"
+              variant="flat"
             >
               导出数据库
             </v-btn>
@@ -616,6 +753,7 @@ async function retrySettings() {
               prepend-icon="mdi-database-import-outline"
               :loading="databaseImporting"
               @click="openDatabaseImportStartDialog"
+              variant="flat"
             >
               导入数据库
             </v-btn>
@@ -637,7 +775,9 @@ async function retrySettings() {
                 <div class="about-version">
                   <strong>{{ aboutInfo?.version || '-' }}</strong>
                   <a
-                    v-if="aboutInfo?.latest_version && aboutInfo.latest_release_url"
+                    v-if="
+                      aboutInfo?.latest_version && aboutInfo.latest_release_url
+                    "
                     :href="aboutInfo.latest_release_url"
                     rel="noreferrer"
                     target="_blank"
@@ -651,7 +791,10 @@ async function retrySettings() {
               <div class="about-info-row">
                 <span>GitHub</span>
                 <a
-                  :href="aboutInfo?.repository_url || 'https://github.com/lzcer/MusicPilot'"
+                  :href="
+                    aboutInfo?.repository_url ||
+                    'https://github.com/lzcer/MusicPilot'
+                  "
                   rel="noreferrer"
                   target="_blank"
                 >
@@ -660,7 +803,11 @@ async function retrySettings() {
               </div>
               <div class="about-info-row">
                 <span>发布频道</span>
-                <a href="https://telegram.me/musicpilot_channel" rel="noreferrer" target="_blank">
+                <a
+                  href="https://telegram.me/musicpilot_channel"
+                  rel="noreferrer"
+                  target="_blank"
+                >
                   @musicpilot_channel
                 </a>
               </div>
@@ -679,3 +826,5 @@ async function retrySettings() {
     </v-window>
   </section>
 </template>
+
+<style scoped src="../styles/settings-page.css"></style>
