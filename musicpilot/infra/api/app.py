@@ -10624,16 +10624,27 @@ def _source_search_entries(
 ) -> list[FileEntryResponse]:
     needle = query.casefold()
     entries: list[FileEntryResponse] = []
-    for item in directory.rglob("*"):
-        entry = _source_entry_response(root, item)
-        if entry is None:
+    pending = [directory]
+    while pending and len(entries) < limit:
+        current = pending.pop()
+        try:
+            items = list(current.iterdir())
+        except OSError:
             continue
-        text = f"{entry.name} {entry.path}".casefold()
-        if needle not in text:
-            continue
-        entries.append(entry)
-        if len(entries) >= limit:
-            break
+        subdirectories: list[Path] = []
+        for item in items:
+            entry = _source_entry_response(root, item)
+            if entry is None:
+                continue
+            if entry.type == "directory" and entry.path == _source_relative_path(root, item):
+                subdirectories.append(item)
+            text = f"{entry.name} {entry.path}".casefold()
+            if needle not in text:
+                continue
+            entries.append(entry)
+            if len(entries) >= limit:
+                break
+        pending.extend(reversed(subdirectories))
     entries.sort(key=lambda item: (item.type != "directory", item.path.casefold()))
     return entries
 
@@ -10643,15 +10654,23 @@ def _source_entry_response(root: Path, path: Path) -> FileEntryResponse | None:
         resolved = path.resolve()
         if not resolved.is_relative_to(root):
             return None
-        stat = resolved.stat()
+        file_stat = resolved.stat()
     except OSError:
         return None
-    if resolved.is_dir():
+    if stat.S_ISDIR(file_stat.st_mode):
+        if (
+            path.name.startswith(".")
+            or path.name.casefold() == "@eadir"
+            or resolved.name.startswith(".")
+            or resolved.name.casefold() == "@eadir"
+            or getattr(file_stat, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_HIDDEN
+        ):
+            return None
         entry_type = "directory"
         size = None
-    elif resolved.is_file():
+    elif stat.S_ISREG(file_stat.st_mode):
         entry_type = "file"
-        size = stat.st_size
+        size = file_stat.st_size
     else:
         return None
     return FileEntryResponse(
@@ -10659,7 +10678,7 @@ def _source_entry_response(root: Path, path: Path) -> FileEntryResponse | None:
         path=_source_relative_path(root, resolved),
         type=entry_type,
         size=size,
-        modified_at=datetime.fromtimestamp(stat.st_mtime, UTC),
+        modified_at=datetime.fromtimestamp(file_stat.st_mtime, UTC),
     )
 
 
