@@ -4,15 +4,25 @@ import type { WorkspaceActions } from '../actions'
 import type { LogEntry, DebugLoggingState } from '../../types/musicpilot'
 
 export function createLogsActions(state: WorkspaceState, actions: WorkspaceActions) {
-  const { logPaused, logsLoading, logs, debugLoggingEnabled, debugLoggingLoading, logLevel } = state
+  const { logPaused, logsLoading, logsLoadFailed, logs, debugLoggingEnabled, debugLoggingLoading, logLevel } =
+    state
+  let listRequestId = 0
 
-  async function loadLogs(force = false) {
-    if (logPaused.value && !force) return
-    logsLoading.value = true
+  async function loadLogs(force = false, silent = false) {
+    if ((logPaused.value && !force) || (silent && logsLoading.value)) return
+    const requestId = ++listRequestId
+    if (!silent) logsLoading.value = true
     try {
-      logs.value = await api<LogEntry[]>('/api/logs?limit=300')
+      const rows = await api<LogEntry[]>('/api/logs?limit=300')
+      if (requestId !== listRequestId) return
+      logs.value = rows
+      logsLoadFailed.value = false
+    } catch (error) {
+      if (requestId !== listRequestId) return
+      if (!silent) logsLoadFailed.value = true
+      throw error
     } finally {
-      logsLoading.value = false
+      if (requestId === listRequestId) logsLoading.value = false
     }
   }
 

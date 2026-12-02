@@ -25,6 +25,8 @@ export function createSearchActions(state: WorkspaceState, actions: WorkspaceAct
     searchArtist,
     metadataSearchGeneration,
     searchDialog,
+    searchSitesLoading,
+    activePage,
     metadataSearchLoading,
     metadataPageLoading,
     metadataPageLoadFailed,
@@ -276,19 +278,24 @@ export function createSearchActions(state: WorkspaceState, actions: WorkspaceAct
   }
 
   async function ensureSearchSites() {
+    if (searchSitesLoading.value) return false
+    searchSitesLoading.value = true
     try {
       await actions.loadSites()
       return true
     } catch (error) {
       actions.notify(error instanceof Error ? error.message : '站点加载失败', 'error')
       return false
+    } finally {
+      searchSitesLoading.value = false
     }
   }
 
   async function openDirectSiteSearchConfirm() {
-    if (!(await ensureSearchSites())) return
     const title = actions.trimmedInput(searchText.value)
-    if (!title) return
+    if (!title || !(await ensureSearchSites())) return
+    if (!searchDialog.value || activePage.value !== 'search') return
+    if (title !== actions.trimmedInput(searchText.value)) return
     stopMetadataCandidatePaging()
     searchDialog.value = false
     metadataCandidates.value = []
@@ -316,7 +323,9 @@ export function createSearchActions(state: WorkspaceState, actions: WorkspaceAct
   }
 
   async function openSiteConfirm(candidate: MediaCandidate) {
+    const generation = metadataSearchGeneration.value
     if (!(await ensureSearchSites())) return
+    if (activePage.value !== 'search' || generation !== metadataSearchGeneration.value) return
     const media = rawMediaCandidate(candidate)
     selectedMedia.value = media
     selectedAlbumNames.value = albumList(media)

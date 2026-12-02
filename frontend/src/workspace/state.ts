@@ -200,6 +200,7 @@ export function createWorkspaceState(actions: WorkspaceActions) {
   const logs = ref<LogEntry[]>([])
 
   const logsLoading = ref(false)
+  const logsLoadFailed = ref(false)
 
   const logPaused = ref(false)
 
@@ -219,7 +220,7 @@ export function createWorkspaceState(actions: WorkspaceActions) {
 
   const musicLibraryTotal = ref(0)
 
-  const musicLibraryStats = ref<MusicLibraryStats>({ songs: 0, albums: 0, artists: 0 })
+  const musicLibraryStats = ref<MusicLibraryStats | null>(null)
 
   const musicLibraryLoading = ref(false)
 
@@ -240,6 +241,8 @@ export function createWorkspaceState(actions: WorkspaceActions) {
   const metadataSearchGeneration = ref(0)
 
   const downloads = ref<DownloadTask[]>([])
+  const downloadsLoading = ref(false)
+  const downloadsLoadFailed = ref(false)
 
   const downloadTaskItems = ref<DownloadTaskItem[]>([])
 
@@ -258,6 +261,8 @@ export function createWorkspaceState(actions: WorkspaceActions) {
   const selectedSystemTaskIds = ref<number[]>([])
 
   const mediaFiles = ref<MediaFile[]>([])
+  const mediaLoading = ref(false)
+  const mediaLoadFailed = ref(false)
 
   const mediaQuery = ref('')
 
@@ -357,6 +362,9 @@ export function createWorkspaceState(actions: WorkspaceActions) {
   const musicLibraryTracks = ref<MusicLibraryTrack[]>([])
 
   const sites = ref<Site[]>([])
+  const sitesLoading = ref(false)
+  const sitesLoadFailed = ref(false)
+  const searchSitesLoading = ref(false)
 
   const downloaders = ref<DownloaderConfig[]>([])
 
@@ -511,6 +519,8 @@ export function createWorkspaceState(actions: WorkspaceActions) {
   const playlistDownloading = ref(false)
 
   const playlistLibrarySyncDialog = ref(false)
+
+  const playlistLibrarySyncLoadingId = ref<number | null>(null)
 
   const playlistLibrarySyncingIds = ref<number[]>([])
 
@@ -1296,6 +1306,7 @@ export function createWorkspaceState(actions: WorkspaceActions) {
     visibleTorrentFileNodes,
     logs,
     logsLoading,
+    logsLoadFailed,
     logPaused,
     logLevel,
     logQuery,
@@ -1316,6 +1327,8 @@ export function createWorkspaceState(actions: WorkspaceActions) {
     metadataSearchStream,
     metadataSearchGeneration,
     downloads,
+    downloadsLoading,
+    downloadsLoadFailed,
     downloadTaskItems,
     selectedDownloadTask,
     selectedDownloadIds,
@@ -1325,6 +1338,8 @@ export function createWorkspaceState(actions: WorkspaceActions) {
     systemTasks,
     selectedSystemTaskIds,
     mediaFiles,
+    mediaLoading,
+    mediaLoadFailed,
     mediaQuery,
     mediaPage,
     mediaPageSize,
@@ -1363,6 +1378,9 @@ export function createWorkspaceState(actions: WorkspaceActions) {
     fileDetailCoverSource,
     musicLibraryTracks,
     sites,
+    sitesLoading,
+    sitesLoadFailed,
+    searchSitesLoading,
     downloaders,
     mediaServers,
     notifiers,
@@ -1440,6 +1458,7 @@ export function createWorkspaceState(actions: WorkspaceActions) {
     downloadItemsLoading,
     playlistDownloading,
     playlistLibrarySyncDialog,
+    playlistLibrarySyncLoadingId,
     playlistLibrarySyncingIds,
     playlistLibrarySyncBindings,
     playlistLibrarySyncForm,

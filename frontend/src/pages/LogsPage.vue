@@ -5,6 +5,7 @@ const {
   refreshData,
   LOG_LEVEL_OPTIONS,
   logsLoading,
+  logsLoadFailed,
   logPaused,
   logLevel,
   logQuery,
@@ -78,12 +79,13 @@ const {
         </v-btn>
       </v-card-text>
       <div class="log-list" role="region" aria-label="日志内容" tabindex="0">
-        <div v-if="!filteredLogs.length" class="logs-empty">
-          <v-icon
-            icon="mdi-text-box-search-outline"
-            size="32"
-            color="primary"
-          /><span>{{ logsLoading ? '正在加载日志' : '暂无日志' }}</span>
+        <div v-if="logsLoading && !filteredLogs.length" class="logs-empty" role="status">
+          <v-progress-circular indeterminate color="primary" size="32" width="3" aria-hidden="true" />
+          <span>正在加载日志</span>
+        </div>
+        <div v-else-if="!filteredLogs.length" class="logs-empty">
+          <v-icon icon="mdi-text-box-search-outline" size="32" color="primary" />
+          <span>{{ logsLoadFailed ? '日志加载失败，请刷新重试。' : '暂无日志' }}</span>
         </div>
         <div
           v-for="entry in filteredLogs"

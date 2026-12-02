@@ -4,6 +4,8 @@ import { useWorkspace } from '../workspace'
 const {
   refreshData,
   mediaFiles,
+  mediaLoading,
+  mediaLoadFailed,
   mediaQuery,
   mediaPage,
   mediaPageSize,
@@ -44,7 +46,15 @@ const {
         <h1>整理记录</h1>
         <p>查看文件整理结果，处理失败记录与手动匹配元数据。</p>
       </div>
-      <v-btn prepend-icon="mdi-refresh" color="primary" variant="tonal" @click="refreshData(loadMedia)">刷新</v-btn>
+      <v-btn
+        prepend-icon="mdi-refresh"
+        color="primary"
+        variant="tonal"
+        :loading="mediaLoading"
+        @click="refreshData(loadMedia)"
+      >
+        刷新
+      </v-btn>
     </header>
     <div class="organize-filters" aria-label="整理记录筛选">
       <v-text-field
@@ -76,7 +86,9 @@ const {
         <div class="organize-list-heading">
           <h2>记录列表</h2>
           <span v-if="selectedMediaIds.length">已选 {{ selectedMediaIds.length }} 项</span>
-          <span v-else>本页 {{ mediaFiles.length }} 条</span>
+          <span v-else-if="mediaFiles.length || (!mediaLoading && !mediaLoadFailed)">
+            本页 {{ mediaFiles.length }} 条
+          </span>
         </div>
         <v-btn
           prepend-icon="mdi-refresh"
@@ -108,12 +120,30 @@ const {
           清空记录
         </v-btn>
       </div>
-      <div v-if="!mediaFiles.length" class="organize-empty">
+      <v-alert
+        v-if="mediaLoadFailed && !mediaLoading"
+        type="error"
+        variant="tonal"
+        class="ma-4"
+      >
+        整理记录加载失败，请刷新重试。
+      </v-alert>
+      <v-progress-linear
+        v-if="mediaLoading && mediaFiles.length"
+        indeterminate
+        color="primary"
+        aria-label="正在更新整理记录"
+      />
+      <div v-if="mediaLoading && !mediaFiles.length" class="loading-panel" role="status">
+        <v-progress-circular indeterminate color="primary" size="34" width="3" aria-hidden="true" />
+        <span>正在加载整理记录</span>
+      </div>
+      <div v-else-if="!mediaFiles.length && !mediaLoadFailed" class="organize-empty">
         <v-icon icon="mdi-folder-outline" size="32" />
         <span>暂无整理记录</span>
       </div>
       <v-data-table
-        v-if="mediaFiles.length"
+        v-else-if="mediaFiles.length"
         :headers="mediaTableHeaders"
         :items="mediaFiles"
         :items-per-page="-1"
@@ -256,7 +286,7 @@ const {
         </template>
         <template #bottom></template>
       </v-data-table>
-      <div class="pagination-row">
+      <div v-if="mediaFiles.length || (!mediaLoading && !mediaLoadFailed)" class="pagination-row">
         <v-select
           v-model="mediaPageSize"
           :items="[20, 50, 100]"
@@ -271,7 +301,7 @@ const {
           :length="mediaPageLength"
           density="comfortable"
           total-visible="7"
-          @update:model-value="loadMedia"
+          @update:model-value="loadMedia().catch(() => undefined)"
         />
         <v-chip variant="outlined" class="mp-info-badge">共 {{ mediaTotal }} 条</v-chip>
       </div>

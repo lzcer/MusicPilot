@@ -40,15 +40,15 @@ const {
     <dl class="library-stats">
       <div>
         <dt>歌曲</dt>
-        <dd>{{ musicLibraryStats.songs }}</dd>
+        <dd>{{ musicLibraryStats?.songs ?? '—' }}</dd>
       </div>
       <div>
         <dt>专辑</dt>
-        <dd>{{ musicLibraryStats.albums }}</dd>
+        <dd>{{ musicLibraryStats?.albums ?? '—' }}</dd>
       </div>
       <div>
         <dt>艺术家</dt>
-        <dd>{{ musicLibraryStats.artists }}</dd>
+        <dd>{{ musicLibraryStats?.artists ?? '—' }}</dd>
       </div>
     </dl>
     <v-card class="library-panel">
@@ -151,8 +151,9 @@ const {
           total-visible="5"
           @update:model-value="loadMusicLibrary"
         />
-        <v-chip variant="outlined" class="mp-info-badge">共 {{ musicLibraryTotal }} 条</v-chip
-        >
+        <v-chip v-if="musicLibraryStats" variant="outlined" class="mp-info-badge">
+          共 {{ musicLibraryTotal }} 条
+        </v-chip>
       </div>
     </v-card>
   </section>

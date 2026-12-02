@@ -114,7 +114,7 @@ const {
           </button>
         </div>
         <div class="files-batch-actions">
-          <span class="files-count">{{
+          <span v-if="fileEntries.length || !fileLoading" class="files-count">{{
             selectedFilePaths.length
               ? `已选 ${selectedFilePaths.length} 项`
               : `${fileEntries.length} 个项目`

@@ -3,6 +3,7 @@ import { useWorkspace } from '../workspace'
 
 const {
   searchDialog,
+  searchSitesLoading,
   metadataSearchLoading,
   torrentSearchLoading,
   searchResultView,
@@ -93,14 +94,19 @@ const {
       </div>
     </div>
 
-    <div v-if="metadataSearchLoading" class="loading-panel search-surface" role="status">
-      <v-progress-circular indeterminate color="primary" size="34" width="3" />
-      <span>正在搜索媒体信息</span>
+    <div
+      v-if="metadataSearchLoading || (searchSitesLoading && !searchDialog && !metadataCandidates.length)"
+      class="loading-panel search-surface"
+      role="status"
+    >
+      <v-progress-circular indeterminate color="primary" size="34" width="3" aria-hidden="true" />
+      <span>{{ metadataSearchLoading ? '正在搜索媒体信息' : '正在加载可用站点' }}</span>
     </div>
 
     <div
       v-if="
         !metadataSearchLoading &&
+        !searchSitesLoading &&
         !torrentSearchLoading &&
         !metadataCandidates.length &&
         !selectedMedia &&
@@ -118,7 +124,11 @@ const {
       class="search-section-heading"
     >
       <h2>媒体信息 <span>{{ metadataCandidates.length }}</span></h2>
-      <p>选择匹配的条目，继续确认专辑和搜索站点。</p>
+      <p v-if="searchSitesLoading && !searchDialog" class="d-flex align-center ga-2" role="status">
+        <v-progress-circular indeterminate size="16" width="2" color="primary" aria-hidden="true" />
+        正在加载可用站点
+      </p>
+      <p v-else>选择匹配的条目，继续确认专辑和搜索站点。</p>
     </header>
     <div
       v-if="metadataCandidates.length && !metadataSearchLoading"
@@ -132,6 +142,7 @@ const {
         role="button"
         tabindex="0"
         :aria-label="`${candidate.title} · ${candidate.artist || '未知艺人'}`"
+        :aria-disabled="searchSitesLoading || undefined"
         @click="openSiteConfirm(candidate)"
         @keydown.enter.prevent="openSiteConfirm(candidate)"
         @keydown.space.prevent="openSiteConfirm(candidate)"

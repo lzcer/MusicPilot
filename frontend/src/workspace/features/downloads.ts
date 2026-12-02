@@ -16,6 +16,8 @@ export function createDownloadsActions(state: WorkspaceState, actions: Workspace
     selectedMedia,
     selectedSiteIds,
     downloads,
+    downloadsLoading,
+    downloadsLoadFailed,
     downloadableTaskIds,
     selectedDownloadIds,
     selectedDownloadTask,
@@ -57,9 +59,25 @@ export function createDownloadsActions(state: WorkspaceState, actions: Workspace
     await loadDownloads()
   }
 
-  async function loadDownloads() {
-    downloads.value = await api<DownloadTask[]>('/api/downloads')
-    syncSelectedDownloadIds()
+  let listRequestId = 0
+
+  async function loadDownloads(silent = false) {
+    if (silent && downloadsLoading.value) return
+    const requestId = ++listRequestId
+    if (!silent) downloadsLoading.value = true
+    try {
+      const rows = await api<DownloadTask[]>('/api/downloads')
+      if (requestId !== listRequestId) return
+      downloads.value = rows
+      downloadsLoadFailed.value = false
+      syncSelectedDownloadIds()
+    } catch (error) {
+      if (requestId !== listRequestId) return
+      if (!silent) downloadsLoadFailed.value = true
+      throw error
+    } finally {
+      if (requestId === listRequestId) downloadsLoading.value = false
+    }
   }
 
   function syncSelectedDownloadIds() {

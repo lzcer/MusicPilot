@@ -5,6 +5,8 @@ const {
   refreshData,
   selectedDownloadIds,
   downloadActiveOnly,
+  downloadsLoading,
+  downloadsLoadFailed,
   filteredDownloads,
   downloadEmptyText,
   allDownloadsSelected,
@@ -28,15 +30,23 @@ const {
         <h1>下载管理</h1>
         <p>查看下载任务、刮削状态与文件明细。</p>
       </div>
-      <v-btn prepend-icon="mdi-refresh" color="primary" variant="tonal" @click="refreshData(loadDownloads)"
-        >刷新</v-btn
+      <v-btn
+        prepend-icon="mdi-refresh"
+        color="primary"
+        variant="tonal"
+        :loading="downloadsLoading"
+        @click="refreshData(loadDownloads)"
       >
+        刷新
+      </v-btn>
     </header>
     <v-card class="downloads-panel">
       <div class="toolbar-row download-toolbar">
         <div class="download-list-heading">
           <h2>任务列表</h2>
-          <span>{{ filteredDownloads.length }} 个任务</span>
+          <span v-if="filteredDownloads.length || (!downloadsLoading && !downloadsLoadFailed)">
+            {{ filteredDownloads.length }} 个任务
+          </span>
         </div>
         <span v-if="selectedDownloadIds.length" class="download-selection-count">
           已选 {{ selectedDownloadIds.length }} 项
@@ -63,11 +73,29 @@ const {
       <div v-if="filteredDownloads.length" class="download-scroll-hint">
         横向滚动可查看完整信息，右侧保留任务操作。
       </div>
-      <div v-if="!filteredDownloads.length" class="download-empty">
+      <v-alert
+        v-if="downloadsLoadFailed && !downloadsLoading"
+        type="error"
+        variant="tonal"
+        class="ma-4"
+      >
+        下载任务加载失败，请刷新重试。
+      </v-alert>
+      <v-progress-linear
+        v-if="downloadsLoading && filteredDownloads.length"
+        indeterminate
+        color="primary"
+        aria-label="正在刷新下载任务"
+      />
+      <div v-if="downloadsLoading && !filteredDownloads.length" class="loading-panel" role="status">
+        <v-progress-circular indeterminate color="primary" size="34" width="3" aria-hidden="true" />
+        <span>正在加载下载任务</span>
+      </div>
+      <div v-else-if="!filteredDownloads.length && !downloadsLoadFailed" class="download-empty">
         <v-icon icon="mdi-download" size="30" />
         <span>{{ downloadEmptyText }}</span>
       </div>
-      <v-table v-else class="download-table">
+      <v-table v-else-if="filteredDownloads.length" class="download-table">
         <thead>
           <tr>
             <th class="select-cell">

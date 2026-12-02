@@ -21,6 +21,8 @@ export function createMediaActions(state: WorkspaceState, actions: WorkspaceActi
     mediaQuery,
     mediaStatusFilter,
     mediaFiles,
+    mediaLoading,
+    mediaLoadFailed,
     mediaTotal,
     mediaFileIds,
     selectedMediaIds,
@@ -57,6 +59,7 @@ export function createMediaActions(state: WorkspaceState, actions: WorkspaceActi
 
   async function loadMedia() {
     const requestId = ++listRequestId
+    mediaLoading.value = true
     const params = new URLSearchParams({
       page: String(mediaPage.value),
       page_size: String(mediaPageSize.value)
@@ -64,19 +67,28 @@ export function createMediaActions(state: WorkspaceState, actions: WorkspaceActi
     const query = actions.trimmedInput(mediaQuery.value)
     if (query) params.set('q', query)
     if (mediaStatusFilter.value) params.set('status', mediaStatusFilter.value)
-    const response = await api<PageResponse<MediaFile>>(`/api/media?${params.toString()}`)
-    if (requestId !== listRequestId) return
-    mediaFiles.value = response.items
-    mediaTotal.value = response.total
-    mediaPage.value = response.page
-    mediaPageSize.value = response.page_size
-    const existingIds = new Set(mediaFileIds.value)
-    selectedMediaIds.value = selectedMediaIds.value.filter((id) => existingIds.has(id))
+    try {
+      const response = await api<PageResponse<MediaFile>>(`/api/media?${params.toString()}`)
+      if (requestId !== listRequestId) return
+      mediaFiles.value = response.items
+      mediaTotal.value = response.total
+      mediaPage.value = response.page
+      mediaPageSize.value = response.page_size
+      mediaLoadFailed.value = false
+      const existingIds = new Set(mediaFileIds.value)
+      selectedMediaIds.value = selectedMediaIds.value.filter((id) => existingIds.has(id))
+    } catch (error) {
+      if (requestId !== listRequestId) return
+      mediaLoadFailed.value = true
+      throw error
+    } finally {
+      if (requestId === listRequestId) mediaLoading.value = false
+    }
   }
 
   function applyMediaFilters() {
     mediaPage.value = 1
-    void loadMedia()
+    void loadMedia().catch(() => undefined)
   }
 
   function deleteMediaFile(row: MediaFile) {

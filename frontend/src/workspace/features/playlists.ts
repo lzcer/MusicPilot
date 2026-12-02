@@ -64,6 +64,8 @@ export function createPlaylistsActions(state: WorkspaceState, actions: Workspace
     playlistTrackEditDialog,
     playlistTrackEditSaving,
     playlistLibrarySyncingIds,
+    playlistLibrarySyncLoadingId,
+    activePage,
     mediaServers,
     playlistLibrarySyncBindings,
     playlistLibrarySyncForm,
@@ -515,32 +517,33 @@ export function createPlaylistsActions(state: WorkspaceState, actions: Workspace
   }
 
   async function openPlaylistLibrarySyncDialog(playlist: Playlist) {
-    if (!mediaServers.value.length) {
-      await actions.loadMediaServers()
-    }
+    if (playlistLibrarySyncLoadingId.value !== null) return
+    playlistLibrarySyncLoadingId.value = playlist.id
     try {
-      playlistLibrarySyncBindings.value = await api<PlaylistLibrarySyncBinding[]>(
+      if (!mediaServers.value.length) await actions.loadMediaServers()
+      const bindings = await api<PlaylistLibrarySyncBinding[]>(
         `/api/playlists/${playlist.id}/library-sync-bindings`
       )
+      if (activePage.value !== 'playlists') return
+      playlistLibrarySyncBindings.value = bindings
+      const defaultServer = mediaServers.value.find(
+        (item) => item.enabled && item.is_default && item.id
+      )
+      const firstEnabled = mediaServers.value.find((item) => item.enabled && item.id)
+      const mediaServerId = defaultServer?.id || firstEnabled?.id || ''
+      const binding = bindings.find((item) => item.media_server_id === mediaServerId)
+      playlistLibrarySyncForm.value = {
+        playlist,
+        media_server_id: mediaServerId,
+        public: binding?.public ?? false,
+        auto_sync: Boolean(binding)
+      }
+      playlistLibrarySyncDialog.value = true
     } catch (error) {
       actions.notify(error instanceof Error ? error.message : '自动同步配置加载失败', 'error')
-      return
+    } finally {
+      playlistLibrarySyncLoadingId.value = null
     }
-    const defaultServer = mediaServers.value.find(
-      (item) => item.enabled && item.is_default && item.id
-    )
-    const firstEnabled = mediaServers.value.find((item) => item.enabled && item.id)
-    const mediaServerId = defaultServer?.id || firstEnabled?.id || ''
-    const binding = playlistLibrarySyncBindings.value.find(
-      (item) => item.media_server_id === mediaServerId
-    )
-    playlistLibrarySyncForm.value = {
-      playlist,
-      media_server_id: mediaServerId,
-      public: binding?.public ?? false,
-      auto_sync: Boolean(binding)
-    }
-    playlistLibrarySyncDialog.value = true
   }
 
   function applyPlaylistLibrarySyncBinding(mediaServerId: string) {

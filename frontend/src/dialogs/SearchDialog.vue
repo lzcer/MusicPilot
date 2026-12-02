@@ -6,6 +6,7 @@ const {
   searchText,
   searchArtist,
   searchLoading,
+  searchSitesLoading,
   trimmedInput,
   runSearch,
   openDirectSiteSearchConfirm
@@ -43,6 +44,7 @@ const {
           prepend-icon="mdi-server-network"
           variant="text"
           :disabled="!trimmedInput(searchText)"
+          :loading="searchSitesLoading"
           @click="openDirectSiteSearchConfirm"
         >
           搜索站点

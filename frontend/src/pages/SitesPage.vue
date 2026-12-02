@@ -4,6 +4,10 @@ import { useWorkspace } from '../workspace'
 
 const {
   sites,
+  sitesLoading,
+  sitesLoadFailed,
+  loadSites,
+  refreshData,
   draggedSiteId,
   sitePrioritySaving,
   activeConfigMenu,
@@ -33,11 +37,25 @@ const {
         >新增站点</v-btn
       >
     </header>
-    <v-card v-if="!sites.length" class="sites-empty">
+    <v-alert v-if="sitesLoadFailed && !sitesLoading" type="error" variant="tonal">
+      站点加载失败。
+      <v-btn variant="text" @click="refreshData(loadSites)">重试</v-btn>
+    </v-alert>
+    <v-progress-linear
+      v-if="sitesLoading && sites.length"
+      indeterminate
+      color="primary"
+      aria-label="正在刷新站点"
+    />
+    <v-card v-if="sitesLoading && !sites.length" class="loading-panel" role="status">
+      <v-progress-circular indeterminate color="primary" size="34" width="3" aria-hidden="true" />
+      <span>正在加载站点</span>
+    </v-card>
+    <v-card v-else-if="!sites.length && !sitesLoadFailed" class="sites-empty">
       <v-icon icon="mdi-server-network" color="primary" size="32" />
       <span>暂无站点</span>
     </v-card>
-    <div v-else class="card-grid sites-grid">
+    <div v-else-if="sites.length" class="card-grid sites-grid">
       <v-card
         v-for="site in sites"
         :key="site.id || site.name"

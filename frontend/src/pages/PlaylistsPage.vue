@@ -5,6 +5,7 @@ const {
   refreshData,
   playlists,
   playlistLoading,
+  playlistLibrarySyncLoadingId,
   playlistDownloading,
   loadPlaylists,
   openPlaylistImportDialog,
@@ -26,7 +27,7 @@ const {
     <header class="playlists-heading">
       <div class="playlists-heading-title">
         <h1>歌单</h1>
-        <span>{{ playlists.length }} 个歌单</span>
+        <span v-if="playlists.length || !playlistLoading">{{ playlists.length }} 个歌单</span>
       </div>
       <div class="playlists-heading-actions">
         <v-btn
@@ -152,7 +153,12 @@ const {
                   size="small"
                   title="同步到音乐库"
                   :aria-label="`同步到音乐库 ${playlist.name}`"
-                  :loading="isPlaylistSyncingToLibrary(playlist.id)"
+                  :loading="
+                    playlistLibrarySyncLoadingId === playlist.id || isPlaylistSyncingToLibrary(playlist.id)
+                  "
+                  :disabled="
+                    playlistLibrarySyncLoadingId !== null && playlistLibrarySyncLoadingId !== playlist.id
+                  "
                   @click="openPlaylistLibrarySyncDialog(playlist)"
                 />
                 <v-btn

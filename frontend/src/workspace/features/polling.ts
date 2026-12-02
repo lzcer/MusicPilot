@@ -14,14 +14,14 @@ export function createPollingActions(state: WorkspaceState, actions: WorkspaceAc
   function startLogPolling() {
     window.clearInterval(logTimer.value)
     logTimer.value = window.setInterval(() => {
-      void actions.loadLogs().catch(() => undefined)
+      void actions.loadLogs(false, true).catch(() => undefined)
     }, 5000)
   }
 
   function startDownloadPolling() {
     window.clearInterval(downloadTimer.value)
     downloadTimer.value = window.setInterval(() => {
-      void actions.loadDownloads().catch(() => {
+      void actions.loadDownloads(true).catch(() => {
         // Keep polling quiet; visible errors are handled by manual refresh and page load.
       })
     }, 5000)

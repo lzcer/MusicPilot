@@ -6,6 +6,8 @@ import type { Site, TestResponse } from '../../types/musicpilot'
 export function createSitesActions(state: WorkspaceState, actions: WorkspaceActions) {
   const {
     sites,
+    sitesLoading,
+    sitesLoadFailed,
     editingSiteId,
     siteForm,
     siteDialog,
@@ -14,8 +16,22 @@ export function createSitesActions(state: WorkspaceState, actions: WorkspaceActi
     siteTesting
   } = state
 
+  let listRequestId = 0
+
   async function loadSites() {
-    sites.value = await api<Site[]>('/api/sites')
+    const requestId = ++listRequestId
+    sitesLoading.value = true
+    try {
+      const rows = await api<Site[]>('/api/sites')
+      if (requestId !== listRequestId) return
+      sites.value = rows
+      sitesLoadFailed.value = false
+    } catch (error) {
+      if (requestId === listRequestId) sitesLoadFailed.value = true
+      throw error
+    } finally {
+      if (requestId === listRequestId) sitesLoading.value = false
+    }
   }
 
   function openNewSiteDialog() {

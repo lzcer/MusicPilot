@@ -120,7 +120,7 @@ export interface WorkspaceActions {
   switchPage(page: string): void
   confirmDownload(): Promise<void>
   addDownload(result: SearchResult): Promise<void>
-  loadDownloads(): Promise<void>
+  loadDownloads(silent?: boolean): Promise<void>
   syncSelectedDownloadIds(): void
   viewDownloadItems(task: DownloadTask): Promise<void>
   deleteDownloadTask(task: DownloadTask): void
@@ -224,7 +224,7 @@ export interface WorkspaceActions {
   downloadPlaylistTrack(track: PlaylistTrack): Promise<void>
   downloadPlaylistTrackPage(): Promise<void>
   openDeletePlaylist(playlist: Playlist): void
-  loadLogs(force?: boolean): Promise<void>
+  loadLogs(force?: boolean, silent?: boolean): Promise<void>
   addDiscoveryPlaylist(item: DiscoveryPlaylistAction): Promise<void>
   loadDebugLoggingState(): Promise<void>
   setDebugLoggingEnabled(enabled: boolean | null): Promise<void>
