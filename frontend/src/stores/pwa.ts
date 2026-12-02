@@ -6,6 +6,27 @@ interface InstallPromptEvent extends Event {
   userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>
 }
 
+const updateCheckInterval = 60_000
+
+function getWorkerBuildId(worker: ServiceWorker): Promise<string | undefined> {
+  return new Promise((resolve) => {
+    const { port1, port2 } = new MessageChannel()
+    const finish = (buildId?: string) => {
+      window.clearTimeout(timeout)
+      port1.close()
+      resolve(buildId)
+    }
+    const timeout = window.setTimeout(() => finish(), 2000)
+    port1.onmessage = ({ data }) => finish(typeof data === 'string' ? data : undefined)
+    try {
+      worker.postMessage({ type: 'GET_BUILD_ID' }, [port2])
+    } catch {
+      port2.close()
+      finish()
+    }
+  })
+}
+
 export const usePwaStore = defineStore('pwa', () => {
   const online = ref(navigator.onLine)
   const installPrompt = shallowRef<InstallPromptEvent>()
@@ -22,65 +43,85 @@ export const usePwaStore = defineStore('pwa', () => {
   const listeners = new AbortController()
   let initialized = false
   let registration: ServiceWorkerRegistration | undefined
-  let registering = false
+  let checkingForUpdate = false
   const supported = import.meta.env.PROD && window.isSecureContext && 'serviceWorker' in navigator
   let controlled = Boolean(navigator.serviceWorker?.controller)
   let lastUpdateCheck = 0
-  let registrationTimer: number | undefined
   let updateTimer: number | undefined
   let reloadTimer: number | undefined
 
   function offerUpdate() {
+    if (updateReady.value) return
     updateReady.value = true
     showUpdate.value = true
   }
 
-  async function checkForUpdate() {
-    if (!supported || !online.value || document.hidden) return
-    if (Date.now() - lastUpdateCheck < 60_000) return
-    lastUpdateCheck = Date.now()
-    if (!registration) {
-      await register()
-      return
-    }
-    try {
-      await registration.update()
-    } catch {
-      // The active worker remains available when an update cannot be downloaded.
+  function clearUpdate() {
+    updateReady.value = false
+    showUpdate.value = false
+    updateError.value = ''
+  }
+
+  async function syncWaitingUpdate() {
+    const worker = registration?.waiting
+    if (!worker || registration?.installing) return
+    const buildId = await getWorkerBuildId(worker)
+    if (registration?.waiting !== worker || registration.installing || listeners.signal.aborted) return
+    if (buildId === __APP_BUILD_ID__) {
+      clearUpdate()
+      worker.postMessage({ type: 'SKIP_WAITING' })
+    } else {
+      offerUpdate()
     }
   }
 
-  async function register() {
-    if (registering || registration) return
-    registering = true
-    try {
-      registration = await navigator.serviceWorker.register('/sw.js', {
-        scope: '/',
-        updateViaCache: 'none'
-      })
-      if (registration.waiting) offerUpdate()
-      const observeInstalling = () => {
-        const worker = registration?.installing
-        worker?.addEventListener(
-          'statechange',
-          () => {
-            if (
-              worker.state === 'installed' &&
-              registration?.waiting &&
-              navigator.serviceWorker.controller
-            ) offerUpdate()
-          },
-          { signal: listeners.signal }
-        )
-      }
-      registration.addEventListener('updatefound', observeInstalling, { signal: listeners.signal })
-      observeInstalling()
-      updateTimer = window.setInterval(() => void checkForUpdate(), 60 * 60_000)
-    } catch (error) {
-      console.warn('应用离线缓存暂不可用', error)
-    } finally {
-      registering = false
+  function scheduleUpdateCheck(delay: number) {
+    window.clearTimeout(updateTimer)
+    updateTimer = window.setTimeout(() => void checkForUpdate(), delay)
+  }
+
+  async function checkForUpdate() {
+    if (!supported || !online.value || document.hidden || checkingForUpdate) return
+    const elapsed = Date.now() - lastUpdateCheck
+    if (elapsed < updateCheckInterval) {
+      scheduleUpdateCheck(updateCheckInterval - elapsed)
+      return
     }
+    lastUpdateCheck = Date.now()
+    checkingForUpdate = true
+    try {
+      if (!registration) {
+        registration = await navigator.serviceWorker.getRegistration('/')
+        if (!registration) {
+          registration = await navigator.serviceWorker.register('/sw.js', {
+            scope: '/',
+            updateViaCache: 'none'
+          })
+        }
+        registration.addEventListener('updatefound', observeInstalling, { signal: listeners.signal })
+        observeInstalling()
+      }
+      if (registration.active?.state === 'activated' && !registration.installing && !registration.waiting) {
+        await registration.update()
+      }
+      await syncWaitingUpdate()
+    } catch (error) {
+      if (!registration) console.warn('应用离线缓存暂不可用', error)
+    } finally {
+      checkingForUpdate = false
+      if (!listeners.signal.aborted) scheduleUpdateCheck(updateCheckInterval)
+    }
+  }
+
+  function observeInstalling() {
+    const worker = registration?.installing
+    worker?.addEventListener(
+      'statechange',
+      () => {
+        if (worker.state === 'installed' && registration?.waiting === worker) void syncWaitingUpdate()
+      },
+      { signal: listeners.signal }
+    )
   }
 
   function initialize() {
@@ -104,17 +145,29 @@ export const usePwaStore = defineStore('pwa', () => {
       installPrompt.value = undefined
     }, options)
     if (!supported) return
-    navigator.serviceWorker.addEventListener('controllerchange', () => {
+    navigator.serviceWorker.addEventListener('controllerchange', async () => {
+      const worker = navigator.serviceWorker.controller
+      const wasControlled = controlled
+      controlled = Boolean(worker)
       if (updating.value) {
         window.location.reload()
-      } else if (controlled) {
-        offerUpdate()
+      } else if (worker && wasControlled) {
+        const buildId = await getWorkerBuildId(worker)
+        if (navigator.serviceWorker.controller !== worker || listeners.signal.aborted) return
+        if (buildId === __APP_BUILD_ID__) {
+          clearUpdate()
+        } else {
+          offerUpdate()
+        }
       }
-      controlled = true
     }, options)
     document.addEventListener('visibilitychange', () => void checkForUpdate(), options)
+    window.addEventListener('focus', () => void checkForUpdate(), options)
+    window.addEventListener('pageshow', (event) => {
+      if (event.persisted) void checkForUpdate()
+    }, options)
     const schedule = () => {
-      registrationTimer = window.setTimeout(() => void register(), 2000)
+      if (updateTimer === undefined) scheduleUpdateCheck(2000)
     }
     if (document.readyState === 'complete') schedule()
     else window.addEventListener('load', schedule, { ...options, once: true })
@@ -152,9 +205,8 @@ export const usePwaStore = defineStore('pwa', () => {
 
   onScopeDispose(() => {
     listeners.abort()
-    window.clearTimeout(registrationTimer)
     window.clearTimeout(reloadTimer)
-    window.clearInterval(updateTimer)
+    window.clearTimeout(updateTimer)
   })
 
   return {

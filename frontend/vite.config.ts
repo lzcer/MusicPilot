@@ -1,13 +1,20 @@
+import { randomUUID } from 'node:crypto'
 import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
 import vuetify from 'vite-plugin-vuetify'
 import { VitePWA } from 'vite-plugin-pwa'
 
 export default defineConfig({
+  define: {
+    __APP_BUILD_ID__: JSON.stringify(randomUUID())
+  },
   plugins: [
     vue(),
     vuetify({ autoImport: true }),
     VitePWA({
+      strategies: 'injectManifest',
+      srcDir: 'src',
+      filename: 'sw.ts',
       injectRegister: false,
       registerType: 'prompt',
       includeAssets: ['favicon.png', 'apple-touch-icon.png'],
@@ -33,16 +40,8 @@ export default defineConfig({
           }
         ]
       },
-      workbox: {
-        cacheId: 'musicpilot',
-        globPatterns: ['**/*.{js,css,html}'],
-        cleanupOutdatedCaches: true,
-        clientsClaim: true,
-        skipWaiting: false,
-        navigateFallback: '/index.html',
-        navigateFallbackDenylist: [/^\/api(?:\/|$)/, /^\/assets\//, /\/[^/?]+\.[^/?]+(?:\?|$)/],
-        runtimeCaching: [],
-        sourcemap: false
+      injectManifest: {
+        globPatterns: ['**/*.{js,css,html}']
       }
     })
   ],
