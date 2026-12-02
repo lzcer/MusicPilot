@@ -42,7 +42,7 @@ import type {
   AboutInfo,
   LogEntry,
   LogLevel,
-  Artist,
+  ArtistListItem,
   DeleteTarget
 } from '../types/musicpilot'
 
@@ -600,7 +600,7 @@ export function createWorkspaceState(actions: WorkspaceActions) {
 
   const databaseImportFileInput = ref<HTMLInputElement | null>(null)
 
-  const artists = ref<Artist[]>([])
+  const artists = ref<ArtistListItem[]>([])
 
   const artistQuery = ref('')
 

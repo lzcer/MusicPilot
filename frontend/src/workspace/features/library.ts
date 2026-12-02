@@ -1,3 +1,4 @@
+import { watch } from 'vue'
 import { api, apiNoContent } from '../../api'
 import type { WorkspaceState } from '../state'
 import type { WorkspaceActions } from '../actions'
@@ -22,9 +23,10 @@ export function createLibraryActions(state: WorkspaceState, actions: WorkspaceAc
     libraryDeleting
   } = state
 
-  function fetchMusicLibraryPage(page: number, pageSize: number, query: string) {
+  function fetchMusicLibraryPage(page: number, pageSize: number, query: string, artistId?: number) {
     const params = new URLSearchParams({ page: String(page), page_size: String(pageSize) })
     if (query) params.set('q', query)
+    if (artistId !== undefined) params.set('artist_id', String(artistId))
     return api<MusicLibraryTrackPageResponse>(`/api/music-library?${params.toString()}`)
   }
 
@@ -92,24 +94,36 @@ export function createLibraryActions(state: WorkspaceState, actions: WorkspaceAc
     }
   }
 
-  function openLibraryDeleteDialog(track: MusicLibraryTrack) {
+  let refreshAfterDelete: (() => Promise<void>) | undefined
+
+  watch(libraryDeleteDialog, (open) => {
+    if (!open) refreshAfterDelete = undefined
+  })
+
+  function openLibraryDeleteDialog(track: MusicLibraryTrack, onDeleted?: () => Promise<void>) {
     libraryDeleteTrack.value = track
+    refreshAfterDelete = onDeleted
     libraryDeleteDialog.value = true
   }
 
   async function deleteLibraryTrack() {
     const track = libraryDeleteTrack.value
     if (!track || libraryDeleting.value) return
+    const onDeleted = refreshAfterDelete
     libraryDeleting.value = true
     try {
       await apiNoContent(`/api/music-library/${encodeURIComponent(track.id)}`, { method: 'DELETE' })
       libraryDeleteDialog.value = false
-      const remainingPages = Math.max(
-        1,
-        Math.ceil((musicLibraryTotal.value - 1) / musicLibraryPageSize.value)
-      )
-      musicLibraryPage.value = Math.min(musicLibraryPage.value, remainingPages)
-      await loadMusicLibrary()
+      if (onDeleted) {
+        await onDeleted()
+      } else {
+        const remainingPages = Math.max(
+          1,
+          Math.ceil((musicLibraryTotal.value - 1) / musicLibraryPageSize.value)
+        )
+        musicLibraryPage.value = Math.min(musicLibraryPage.value, remainingPages)
+        await loadMusicLibrary()
+      }
       actions.notify('已删除音乐库歌曲')
     } catch (error) {
       actions.notify(error instanceof Error ? error.message : '删除音乐库歌曲失败', 'error')

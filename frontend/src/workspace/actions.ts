@@ -159,14 +159,15 @@ export interface WorkspaceActions {
   fetchMusicLibraryPage(
     page: number,
     pageSize: number,
-    query: string
+    query: string,
+    artistId?: number
   ): Promise<MusicLibraryTrackPageResponse>
   loadMusicLibrary(): Promise<void>
   applyMusicLibraryResponse(response: MusicLibraryTrackPageResponse): void
   applyMusicLibraryFilters(): void
   openLibraryPlaylistDialog(track: MusicLibraryTrack): void
   addLibraryTrackToPlaylist(): Promise<void>
-  openLibraryDeleteDialog(track: MusicLibraryTrack): void
+  openLibraryDeleteDialog(track: MusicLibraryTrack, onDeleted?: () => Promise<void>): void
   deleteLibraryTrack(): Promise<void>
   syncMusicLibrary(): Promise<void>
   loadArtists(): Promise<void>

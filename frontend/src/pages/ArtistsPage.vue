@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { ref } from 'vue'
+import ArtistTracksDialog from '../dialogs/ArtistTracksDialog.vue'
+import type { Artist } from '../types/musicpilot'
 import { useWorkspace } from '../workspace'
 
 const {
@@ -19,6 +22,20 @@ const {
   openArtistAliasDialog,
   openArtistMergeDialog
 } = useWorkspace()
+
+const artistTracksOpen = ref(false)
+const selectedArtist = ref<Artist | null>(null)
+let artistTracksTrigger: HTMLElement | null = null
+
+function showArtistTracks(artist: Artist, event: MouseEvent) {
+  artistTracksTrigger = event.currentTarget as HTMLElement
+  selectedArtist.value = artist
+  artistTracksOpen.value = true
+}
+
+function restoreArtistTracksFocus() {
+  artistTracksTrigger?.focus({ preventScroll: true })
+}
 </script>
 
 <template>
@@ -93,6 +110,7 @@ const {
         <thead>
           <tr>
             <th class="artist-name-col">歌手名（权威名）</th>
+            <th class="artist-song-count-col" aria-sort="descending">歌曲数</th>
             <th class="artist-normalized-col">归一化名</th>
             <th>别名</th>
             <th class="sticky-action-col artist-actions-col">操作</th>
@@ -102,6 +120,19 @@ const {
           <tr v-for="artist in artists" :key="artist.id">
             <td>
               <strong>{{ artist.name }}</strong>
+            </td>
+            <td>
+              <v-btn
+                variant="text"
+                color="primary"
+                size="small"
+                class="artist-song-count"
+                aria-haspopup="dialog"
+                :aria-label="`查看 ${artist.name} 的 ${artist.song_count} 首歌曲`"
+                @click="showArtistTracks(artist, $event)"
+              >
+                {{ artist.song_count }}
+              </v-btn>
             </td>
             <td class="muted">{{ artist.normalized_name }}</td>
             <td>
@@ -172,6 +203,11 @@ const {
         />
       </div>
     </v-card>
+    <ArtistTracksDialog
+      v-model="artistTracksOpen"
+      :artist="selectedArtist"
+      @after-leave="restoreArtistTracksFocus"
+    />
   </section>
 </template>
 
@@ -244,6 +280,15 @@ const {
 .artist-name-col {
   width: 220px;
 }
+.artist-song-count-col {
+  width: 96px;
+}
+.artist-song-count {
+  min-width: 0;
+  padding-inline: 8px;
+  margin-inline: -8px;
+  font-variant-numeric: tabular-nums;
+}
 .artist-normalized-col {
   width: 210px;
 }
@@ -261,7 +306,7 @@ const {
   white-space: normal;
   overflow-wrap: anywhere;
 }
-.artists-table :deep(td:nth-child(2)) {
+.artists-table :deep(td:nth-child(3)) {
   color: var(--mp-text-muted);
 }
 .artists-table :deep(tbody tr:hover td) {
@@ -316,6 +361,12 @@ const {
   .artists-search {
     flex-basis: 100%;
     gap: 10px;
+  }
+  .artist-name-col {
+    width: 136px;
+  }
+  .artist-song-count-col {
+    width: 80px;
   }
   .artist-actions-col {
     width: 108px;

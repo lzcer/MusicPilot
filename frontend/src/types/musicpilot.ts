@@ -681,6 +681,8 @@ export type Artist = {
   aliases: ArtistAlias[]
 }
 
+export type ArtistListItem = Artist & { song_count: number }
+
 export type DeleteTarget = {
   kind: 'site' | 'downloader' | 'mediaServer' | 'notifier' | 'musicPlatform' | 'playlist'
   id: string | number

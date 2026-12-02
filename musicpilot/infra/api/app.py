@@ -147,6 +147,7 @@ from musicpilot.infra.api.schemas import (
     AddArtistAliasRequest,
     ArtistAliasResponse,
     ArtistBuildStatusResponse,
+    ArtistListItemResponse,
     ArtistPageResponse,
     ArtistResponse,
     BuildArtistLibraryResponse,
@@ -268,7 +269,6 @@ from musicpilot.infra.db import Database, SqlAlchemyMediaRepository
 from musicpilot.infra.db.migration import DatabaseMigrationError, DatabaseMigrationService
 from musicpilot.infra.db.models import (
     AlbumIdentityAnchor,
-    Artist,
     DownloaderConfig,
     IndexerSite,
     MediaFile,
@@ -4682,11 +4682,13 @@ def create_app() -> FastAPI:
         page: int = Query(default=1, ge=1),
         page_size: int = Query(default=20, ge=1, le=100),
         q: str | None = Query(default=None),
+        artist_id: int | None = Query(default=None, ge=1),
     ) -> MusicLibraryTrackPageResponse:
         rows, total, albums, artists = await state.repository.list_music_library_tracks_page(
             offset=_page_offset(page, page_size),
             limit=page_size,
             query=_optional_string(q),
+            artist_id=artist_id,
         )
         return MusicLibraryTrackPageResponse(
             items=[_music_library_track_response(item) for item in rows],
@@ -4766,7 +4768,18 @@ def create_app() -> FastAPI:
             query=_optional_string(q),
         )
         return ArtistPageResponse(
-            items=[await _artist_response(state, item) for item in artists],
+            items=[
+                ArtistListItemResponse(
+                    id=artist.id,
+                    name=artist.name,
+                    normalized_name=artist.normalized_name,
+                    aliases=[
+                        ArtistAliasResponse(alias=alias, source="merged") for alias in aliases
+                    ],
+                    song_count=song_count,
+                )
+                for artist, aliases, song_count in artists
+            ],
             total=total,
             page=page,
             page_size=page_size,
@@ -5156,22 +5169,6 @@ def _media_file_response(row: MediaFile) -> MediaFileResponse:
         album=row.album,
         year=row.year,
         track_number=row.track_number,
-    )
-
-
-async def _artist_response(state: AppState, artist: Artist) -> ArtistResponse:
-    raw_aliases = await state.repository.list_artist_aliases(artist.id)
-    aliases_resp: list[ArtistAliasResponse] = []
-    seen: set[str] = set()
-    for alias_name in raw_aliases:
-        if alias_name != artist.name and alias_name not in seen:
-            seen.add(alias_name)
-            aliases_resp.append(ArtistAliasResponse(alias=alias_name, source="merged"))
-    return ArtistResponse(
-        id=artist.id,
-        name=artist.name,
-        normalized_name=artist.normalized_name,
-        aliases=aliases_resp,
     )
 
 

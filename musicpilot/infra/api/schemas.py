@@ -975,8 +975,12 @@ class ArtistResponse(BaseModel):
     aliases: list[ArtistAliasResponse] = Field(default_factory=list)
 
 
+class ArtistListItemResponse(ArtistResponse):
+    song_count: int
+
+
 class ArtistPageResponse(BaseModel):
-    items: list[ArtistResponse]
+    items: list[ArtistListItemResponse]
     total: int
     page: int
     page_size: int

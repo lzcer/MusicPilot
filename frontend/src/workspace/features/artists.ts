@@ -1,7 +1,7 @@
 import { api } from '../../api'
 import type { WorkspaceState } from '../state'
 import type { WorkspaceActions } from '../actions'
-import type { PageResponse, Artist } from '../../types/musicpilot'
+import type { PageResponse, Artist, ArtistListItem } from '../../types/musicpilot'
 
 export function createArtistsActions(state: WorkspaceState, actions: WorkspaceActions) {
   const {
@@ -34,7 +34,7 @@ export function createArtistsActions(state: WorkspaceState, actions: WorkspaceAc
       })
       const query = actions.trimmedInput(artistQuery.value)
       if (query) params.set('q', query)
-      const response = await api<PageResponse<Artist>>(`/api/artists?${params.toString()}`)
+      const response = await api<PageResponse<ArtistListItem>>(`/api/artists?${params.toString()}`)
       if (requestId !== listRequestId) return
       artists.value = response.items
       artistTotal.value = response.total

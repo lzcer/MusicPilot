@@ -5,7 +5,7 @@ import os
 import re
 import time
 import unicodedata
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
@@ -16,6 +16,7 @@ from uuid import uuid4
 from sqlalchemy import String, and_, case, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
+from musicpilot.core.artist import normalize_artist_name, split_artist_credit
 from musicpilot.core.artist_directory import remap_library_path
 from musicpilot.core.defaults import DEFAULT_SEARCH_EXCLUDE_KEYWORDS
 from musicpilot.infra.db.models import (
@@ -76,6 +77,10 @@ class MusicLibraryPageSyncResult:
     written: int
     unchanged: int
     changed_track_ids: tuple[int, ...]
+
+
+def _artist_credit_keys(credit: str) -> set[str]:
+    return {normalize_artist_name(name) for name in (credit, *split_artist_credit(credit))} - {""}
 
 
 def _elapsed_ms(started_at: float) -> float:
@@ -2889,6 +2894,7 @@ class SqlAlchemyMediaRepository:
         offset: int,
         limit: int,
         query: str | None = None,
+        artist_id: int | None = None,
     ) -> tuple[list[MusicLibraryTrack], int, int, int]:
         conditions = []
         if query:
@@ -2903,6 +2909,28 @@ class SqlAlchemyMediaRepository:
                 )
             )
         async with self.database.session() as session:
+            if artist_id is not None:
+                name_rows = await session.execute(
+                    select(Artist.normalized_name, ArtistAlias.normalized_alias)
+                    .outerjoin(ArtistAlias, ArtistAlias.artist_id == Artist.id)
+                    .where(Artist.id == artist_id)
+                )
+                names = {name for row in name_rows for name in row if name}
+                if not names:
+                    return [], 0, 0, 0
+
+                credits = await session.scalars(
+                    select(MusicLibraryTrack.artist)
+                    .where(*conditions, MusicLibraryTrack.artist.is_not(None))
+                    .distinct()
+                )
+                matched_credits = [
+                    credit for credit in credits if credit and names & _artist_credit_keys(credit)
+                ]
+                if not matched_credits:
+                    return [], 0, 0, 0
+                conditions.append(MusicLibraryTrack.artist.in_(matched_credits))
+
             total_result = await session.execute(
                 select(func.count()).select_from(MusicLibraryTrack).where(*conditions)
             )
@@ -2931,6 +2959,7 @@ class SqlAlchemyMediaRepository:
                     MusicLibraryTrack.artist,
                     MusicLibraryTrack.album,
                     MusicLibraryTrack.title,
+                    MusicLibraryTrack.id,
                 )
                 .offset(offset)
                 .limit(limit)
@@ -3504,7 +3533,7 @@ class SqlAlchemyMediaRepository:
         offset: int,
         limit: int,
         query: str | None = None,
-    ) -> tuple[list[Artist], int]:
+    ) -> tuple[list[tuple[Artist, list[str], int]], int]:
         conditions = []
         if query:
             pattern = f"%{query}%"
@@ -3517,17 +3546,50 @@ class SqlAlchemyMediaRepository:
                 )
             )
         async with self.database.session() as session:
-            total_result = await session.execute(
-                select(func.count()).select_from(Artist).where(*conditions)
-            )
-            result = await session.execute(
-                select(Artist)
+            name_rows = await session.execute(
+                select(Artist, ArtistAlias.alias, ArtistAlias.normalized_alias)
+                .outerjoin(ArtistAlias, ArtistAlias.artist_id == Artist.id)
                 .where(*conditions)
-                .order_by(Artist.name)
-                .offset(offset)
-                .limit(limit)
+                .order_by(ArtistAlias.id)
             )
-            return list(result.scalars().all()), int(total_result.scalar_one())
+            artists: dict[int, Artist] = {}
+            aliases_by_artist: dict[int, dict[str, None]] = defaultdict(dict)
+            artist_ids_by_name: dict[str, set[int]] = defaultdict(set)
+            for artist, alias, normalized_alias in name_rows:
+                artists[artist.id] = artist
+                if artist.normalized_name:
+                    artist_ids_by_name[artist.normalized_name].add(artist.id)
+                if alias and alias != artist.name:
+                    aliases_by_artist[artist.id][alias] = None
+                if normalized_alias:
+                    artist_ids_by_name[normalized_alias].add(artist.id)
+
+            counts: Counter[int] = Counter()
+            if artist_ids_by_name:
+                credits = await session.execute(
+                    select(MusicLibraryTrack.artist, func.count())
+                    .where(MusicLibraryTrack.artist.is_not(None))
+                    .group_by(MusicLibraryTrack.artist)
+                )
+                for credit, count in credits:
+                    if not credit:
+                        continue
+                    matched_ids = {
+                        artist_id
+                        for key in _artist_credit_keys(credit)
+                        for artist_id in artist_ids_by_name.get(key, ())
+                    }
+                    for artist_id in matched_ids:
+                        counts[artist_id] += count
+
+            ordered = sorted(
+                artists.values(), key=lambda row: (-counts[row.id], row.name.casefold(), row.id)
+            )
+            rows = [
+                (artist, list(aliases_by_artist[artist.id]), counts[artist.id])
+                for artist in ordered[offset : offset + limit]
+            ]
+            return rows, len(artists)
 
     async def clear_all_artists(self) -> tuple[int, int]:
         """Delete all artists and aliases. Returns (deleted_aliases, deleted_artists)."""
