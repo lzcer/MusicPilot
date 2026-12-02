@@ -10,8 +10,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 import httpx
 from opencc import OpenCC
@@ -23,7 +24,6 @@ logger = logging.getLogger(__name__)
 _t2s = OpenCC("t2s")  # Traditional -> Simplified
 _s2t = OpenCC("s2t")  # Simplified -> Traditional
 _CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
-_LATIN_RE = re.compile(r"[A-Za-z]")
 _BRACKETED_ARTIST_RE = re.compile(
     r"^\s*(?P<outer>.+?)\s*[（(]\s*(?P<inner>[^()（）]+)\s*[）)]\s*$"
 )
@@ -35,6 +35,15 @@ class ArtistInfo:
     name: str
     normalized_name: str
     aliases: tuple[str, ...]
+    musicbrainz_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class MusicBrainzArtist:
+    id: str
+    name: str
+    aliases: tuple[str, ...]
+    sort_name: str
 
 
 def normalize_artist_name(name: str | None) -> str:
@@ -138,26 +147,6 @@ def artist_identity_candidates(name: str | None) -> tuple[str, ...]:
     return _unique_exact_artist_names(tuple(values))
 
 
-def _preferred_canonical_name(
-    candidates: tuple[str, ...],
-    *,
-    fallback: str,
-) -> str:
-    chinese_names: list[str] = []
-    for candidate in candidates:
-        if not _CJK_RE.search(candidate) or re.search(r"[()（）]", candidate):
-            continue
-        simplified = _t2s.convert(candidate).strip()
-        if simplified and simplified not in chinese_names:
-            chinese_names.append(simplified)
-    if chinese_names:
-        return next(
-            (name for name in chinese_names if not _LATIN_RE.search(name)),
-            chinese_names[0],
-        )
-    return fallback.strip()
-
-
 def _identity_candidates_for_names(names: tuple[str, ...]) -> tuple[str, ...]:
     values: list[str] = []
     for name in names:
@@ -225,6 +214,7 @@ class ArtistService:
         self._musicbrainz_enriched_artist_ids: set[int] = set()
         self._musicbrainz_enrichment_lock = asyncio.Lock()
         self._last_musicbrainz_enrichment_at = 0.0
+        self._library_revision = 0
 
     # -- Public API --
 
@@ -302,6 +292,7 @@ class ArtistService:
         *,
         source: str = "manual",
         external_ids: dict[str, str] | None = None,
+        on_name_changed: Callable[[int], Awaitable[None]] | None = None,
     ) -> ArtistInfo:
         """Ensure an artist exists in the database.
 
@@ -323,6 +314,7 @@ class ArtistService:
                     item,
                     source=source,
                     external_ids=external_ids if item == names[0] else None,
+                    on_name_changed=on_name_changed,
                 )
                 if primary is None:
                     primary = info
@@ -330,15 +322,28 @@ class ArtistService:
                 raise ValueError("Artist name cannot be empty")
             return primary
 
+        library_revision = self._library_revision
         artist, _created = await self._ensure_artist_local(
             name,
             source=source,
             external_ids=external_ids,
         )
-        return await self._enrich_artist_from_musicbrainz(
+        enriched = await self._enrich_artist_from_musicbrainz(
             artist,
             lookup_name=name,
+            library_revision=library_revision,
         )
+        if enriched.name != artist.name and on_name_changed is not None:
+            await on_name_changed(enriched.id)
+        return enriched
+
+    async def clear_library(self) -> tuple[int, int]:
+        async with self._musicbrainz_enrichment_lock, self._local_artist_creation_lock:
+            async with self._alias_write_lock:
+                result = await self._repo.clear_all_artists()
+                self._musicbrainz_enriched_artist_ids.clear()
+                self._library_revision += 1
+                return cast(tuple[int, int], result)
 
     async def merge_artists(self, target_id: int, source_id: int) -> ArtistInfo:
         """Merge source artist into target artist.
@@ -372,8 +377,8 @@ class ArtistService:
                 raise ValueError(f"Artist name already exists: {canonical_name}")
 
             clean_aliases: list[str] = []
-            for alias in _unique_exact_artist_names(aliases):
-                if normalize_artist_name(alias) == normalized:
+            for alias in _unique_exact_artist_names((*aliases, artist.name)):
+                if alias == canonical_name:
                     continue
                 alias_matches = await self._find_identity_artists(
                     artist_identity_candidates(alias)
@@ -407,11 +412,9 @@ class ArtistService:
         and playlist_tracks, groups them by identity candidates, then processes
         each group incrementally:
 
-        1. If the artist already exists in the DB -- add any new aliases, skip.
-        2. If it's new -- fetch aliases from MusicBrainz, create artist, commit.
-
-        Each group is committed immediately so partial progress survives crashes.
-        Idempotent: re-running skips already-created artists.
+        New local entries start with a name from the library. MusicBrainz
+        enrichment confirms the identity, imports aliases, and sets the default
+        canonical name once.
 
         Returns the number of artist groups created.
         """
@@ -425,22 +428,18 @@ class ArtistService:
         created = 0
         skipped = 0
         async with httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=5.0)) as client:
-            seen_mb_artists: set[str] = set()
+            enriched_artist_ids: set[int] = set()
             group_count = len(identity_groups)
             for i, ordered_names in enumerate(identity_groups):
-                candidates = _identity_candidates_for_names(ordered_names)
-                canonical = _preferred_canonical_name(
-                    candidates,
-                    fallback=ordered_names[0],
-                )
+                lookup_name = ordered_names[0]
                 logger.info(
                     "Artist build [%d/%d]: processing %s",
                     i + 1,
                     group_count,
-                    canonical,
+                    lookup_name,
                 )
                 artist, was_created = await self._ensure_artist_local(
-                    canonical,
+                    lookup_name,
                     source="media_file",
                     identity_names=ordered_names,
                 )
@@ -448,18 +447,20 @@ class ArtistService:
                     created += 1
                 else:
                     skipped += 1
+                if artist.id in enriched_artist_ids:
+                    continue
                 if i > 0:
                     await asyncio.sleep(1)
-                mb_aliases = await _fetch_musicbrainz_aliases(
+                musicbrainz_artist = await _lookup_musicbrainz_artist(
                     client,
-                    canonical,
+                    artist,
+                    lookup_name,
                     user_agent or self._musicbrainz_user_agent,
-                    seen_mb_artists,
                 )
-                await self._add_aliases_safely(
-                    artist.id,
-                    tuple((alias, "musicbrainz") for alias in mb_aliases),
-                )
+                if musicbrainz_artist and await self._apply_musicbrainz_artist(
+                    artist.id, musicbrainz_artist,
+                ):
+                    enriched_artist_ids.add(artist.id)
 
         logger.info(
             "Artist build done: %d created, %d skipped (from %d names, %d groups)",
@@ -485,6 +486,40 @@ class ArtistService:
                 )
             await self._repo.add_alias(artist_id, alias_name, source)
 
+    async def _apply_musicbrainz_artist(self, artist_id: int, match: MusicBrainzArtist) -> bool:
+        async with self._local_artist_creation_lock, self._alias_write_lock:
+            artist = await self._repo.get_artist(artist_id)
+            if artist is None:
+                return False
+            mbid = (artist.external_ids or {}).get("musicbrainz")
+            if mbid and mbid != match.id:
+                return False
+            names = (match.name, *match.aliases)
+            if not mbid:
+                verified_names = {normalize_artist_name(name) for name in names}
+                local_names = artist_identity_candidates(artist.name)
+                if not any(normalize_artist_name(name) in verified_names for name in local_names):
+                    return False
+                if await self._repo.has_other_artist_with_musicbrainz_id(artist_id, match.id):
+                    return False
+
+            await self._add_aliases_safely_locked(
+                artist_id, tuple((name, "musicbrainz") for name in (*names, match.sort_name)),
+            )
+            if mbid:
+                return True
+
+            conflicts = await self._find_identity_artists(artist_identity_candidates(match.name))
+            if any(conflict.id != artist_id for conflict in conflicts):
+                return False
+            await self._repo.bind_musicbrainz_artist(
+                artist_id,
+                musicbrainz_id=match.id,
+                name=match.name,
+                normalized_name=normalize_artist_name(match.name),
+            )
+            return True
+
     async def list_artists(self) -> list[ArtistInfo]:
         """List all artists with their aliases."""
         artists = await self._repo.list_all_artists()
@@ -497,6 +532,7 @@ class ArtistService:
                     name=artist.name,
                     normalized_name=artist.normalized_name,
                     aliases=tuple(a for a in aliases if a != artist.name),
+                    musicbrainz_id=(artist.external_ids or {}).get("musicbrainz"),
                 )
             )
         return result
@@ -546,8 +582,7 @@ class ArtistService:
         candidates: tuple[str, ...],
         fallback: str,
     ) -> Any:
-        preferred = _preferred_canonical_name(candidates, fallback=fallback)
-        exact_matches = [artist for artist in artists if artist.name == preferred]
+        exact_matches = [artist for artist in artists if artist.name == fallback]
         selected = min(exact_matches or artists, key=lambda artist: artist.id)
         if len(artists) > 1:
             logger.warning(
@@ -577,7 +612,6 @@ class ArtistService:
         candidates = _identity_candidates_for_names(lookup_names)
         if not candidates:
             raise ValueError("Artist name cannot be empty")
-        canonical = _preferred_canonical_name(candidates, fallback=clean_name)
 
         async with self._local_artist_creation_lock:
             matches = await self._find_identity_artists(candidates)
@@ -590,8 +624,8 @@ class ArtistService:
                 created = False
             else:
                 artist = await self._repo.create_artist(
-                    name=canonical,
-                    normalized_name=normalize_artist_name(canonical),
+                    name=clean_name,
+                    normalized_name=normalize_artist_name(clean_name),
                     external_ids=external_ids or {},
                 )
                 created = True
@@ -641,7 +675,9 @@ class ArtistService:
                 for candidate in candidates
             )
         )
-        owners = await self._repo.list_artist_alias_owners(lookup_aliases)
+        owners = await self._repo.list_artist_alias_owners(
+            tuple(dict.fromkeys(normalize_artist_name(name) for name in lookup_aliases))
+        )
         matching_artists = await self._find_identity_artists(lookup_aliases)
         safe_aliases: list[tuple[str, str]] = []
         for alias, source in alias_sources.items():
@@ -655,7 +691,7 @@ class ArtistService:
             }
             owner_ids = {
                 owner_id
-                for candidate in candidates
+                for candidate in normalized_candidates
                 for owner_id in owners.get(candidate, ())
             }
             owner_ids.update(
@@ -689,6 +725,7 @@ class ArtistService:
             name=artist.name,
             normalized_name=artist.normalized_name,
             aliases=tuple(a for a in aliases if a != artist.name),
+            musicbrainz_id=(artist.external_ids or {}).get("musicbrainz"),
         )
 
     async def _enrich_artist_from_musicbrainz(
@@ -696,10 +733,14 @@ class ArtistService:
         artist: ArtistInfo,
         *,
         lookup_name: str,
+        library_revision: int,
     ) -> ArtistInfo:
-        if artist.id in self._musicbrainz_enriched_artist_ids:
-            return artist
+        if library_revision == self._library_revision:
+            if artist.id in self._musicbrainz_enriched_artist_ids:
+                return artist
         async with self._musicbrainz_enrichment_lock:
+            if library_revision != self._library_revision:
+                raise RuntimeError("Artist library was cleared during enrichment.")
             if artist.id in self._musicbrainz_enriched_artist_ids:
                 return await self._get_artist_info(artist.id)
             loop = asyncio.get_running_loop()
@@ -710,138 +751,118 @@ class ArtistService:
                 async with httpx.AsyncClient(
                     timeout=httpx.Timeout(10.0, connect=5.0)
                 ) as client:
-                    aliases = await asyncio.wait_for(
-                        _fetch_musicbrainz_aliases(
-                            client,
-                            lookup_name,
-                            self._musicbrainz_user_agent,
-                            set(),
+                    match = await asyncio.wait_for(
+                        _lookup_musicbrainz_artist(
+                            client, artist, lookup_name, self._musicbrainz_user_agent,
                         ),
                         timeout=15,
                     )
             except TimeoutError:
                 logger.debug("MusicBrainz enrichment timed out for %r", lookup_name)
-                aliases = set()
+                match = None
             self._last_musicbrainz_enrichment_at = loop.time()
-            await self._add_aliases_safely(
-                artist.id,
-                tuple(
-                    (alias, "musicbrainz")
-                    for alias in sorted(aliases)
-                    if alias != artist.name
-                ),
-            )
+            if match is not None:
+                await self._apply_musicbrainz_artist(artist.id, match)
             self._musicbrainz_enriched_artist_ids.add(artist.id)
             return await self._get_artist_info(artist.id)
 
 
-async def _fetch_musicbrainz_aliases(
-    client: httpx.AsyncClient,
-    name: str,
-    user_agent: str,
-    seen_artists: set[str],
-) -> set[str]:
-    """Fetch aliases for an artist from MusicBrainz.
+def _musicbrainz_artist_names(artist: dict[str, Any]) -> set[str]:
+    names = {(artist.get("name") or "").strip()}
+    names.update((alias.get("name") or "").strip() for alias in artist.get("aliases") or [])
+    names.discard("")
+    return names
 
-    Searches MusicBrainz by name, picks the best matching artist, and returns
-    all aliases (including different languages, scripts, and search variants).
 
-    Returns an empty set if the lookup fails or no match is found.
-    """
-    # Name too short -- not worth querying
-    if not name or len(name) < 2:
-        return set()
+async def _lookup_musicbrainz_artist(
+    client: httpx.AsyncClient, artist: ArtistInfo, lookup_name: str, user_agent: str,
+) -> MusicBrainzArtist | None:
+    if artist.musicbrainz_id:
+        return await _fetch_musicbrainz_detail(client, artist.musicbrainz_id, user_agent)
+
+    local_names = {
+        normalize_artist_name(name) for name in artist_identity_candidates(artist.name)
+    }
+    names = _identity_candidates_for_names((lookup_name, artist.name))
+    for name in names:
+        match = await _search_musicbrainz_artist(client, name, user_agent)
+        if match and any(
+            normalize_artist_name(name) in local_names for name in (match.name, *match.aliases)
+        ):
+            return match
+    return None
+
+
+async def _search_musicbrainz_artist(
+    client: httpx.AsyncClient, name: str, user_agent: str,
+) -> MusicBrainzArtist | None:
+    normalized_name = normalize_artist_name(name)
+    if len(normalized_name) < 2:
+        return None
 
     headers = {"User-Agent": user_agent}
     search_url = "https://musicbrainz.org/ws/2/artist/"
-    queries = (
-        f'artist:"{name}"',
-        f'alias:"{name}"',
-        name,
-    )
-    artists: list[dict[str, Any]] = []
-
-    for query in queries:
-        params = {
-            "query": query,
-            "limit": "5",
-            "fmt": "json",
-        }
+    for query in (f'artist:"{name}"', f'alias:"{name}"', name):
         try:
-            response = await client.get(search_url, params=params, headers=headers)
+            response = await client.get(
+                search_url,
+                params={"query": query, "limit": "5", "fmt": "json"},
+                headers=headers,
+            )
             response.raise_for_status()
             data = response.json()
-        except Exception as exc:  # noqa: BLE001
+        except (httpx.HTTPError, ValueError) as exc:
             logger.debug("MusicBrainz search failed for %r using %r: %s", name, query, exc)
             continue
 
-        artists = data.get("artists") or []
-        if artists:
-            break
+        matches = [
+            candidate
+            for candidate in data.get("artists") or []
+            if candidate.get("id") and any(
+                normalize_artist_name(candidate_name) == normalized_name
+                for candidate_name in _musicbrainz_artist_names(candidate)
+            )
+        ]
+        for candidate in sorted(matches, key=lambda item: item.get("score") or 0, reverse=True):
+            detail = await _fetch_musicbrainz_detail(client, candidate["id"], user_agent)
+            if detail is None:
+                return None
+            if any(
+                normalize_artist_name(candidate_name) == normalized_name
+                for candidate_name in (detail.name, *detail.aliases)
+            ):
+                return detail
+    return None
 
-    if not artists:
-        logger.debug("MusicBrainz: no artist found for %r", name)
-        return set()
 
-    # Pick the best match: prefer score + type=Person
-    best = max(
-        artists,
-        key=lambda a: (
-            a.get("score", 0),
-            1 if a.get("type") in ("Person", "person") else 0,
-        ),
-    )
-    mbid = best.get("id")
-    if not mbid:
-        return set()
-
-    # Avoid re-fetching the same MB artist for different local names
-    if mbid in seen_artists:
-        return set()
-    seen_artists.add(mbid)
-
-    # Fetch full detail with aliases
-    detail_params = {"inc": "aliases", "fmt": "json"}
+async def _fetch_musicbrainz_detail(
+    client: httpx.AsyncClient, musicbrainz_id: str, user_agent: str,
+) -> MusicBrainzArtist | None:
     try:
-        detail_resp = await client.get(
-            f"https://musicbrainz.org/ws/2/artist/{mbid}",
-            params=detail_params,
-            headers=headers,
+        response = await client.get(
+            f"https://musicbrainz.org/ws/2/artist/{musicbrainz_id}",
+            params={"inc": "aliases", "fmt": "json"},
+            headers={"User-Agent": user_agent},
         )
-        detail_resp.raise_for_status()
-        detail = detail_resp.json()
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("MusicBrainz detail fetch failed for %s (%s): %s", name, mbid, exc)
-        return set()
+        response.raise_for_status()
+        data = response.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        logger.debug("MusicBrainz detail fetch failed for %s: %s", musicbrainz_id, exc)
+        return None
 
-    aliases: set[str] = set()
-    raw_aliases = detail.get("aliases") or []
-    for alias in raw_aliases:
-        al_name = (alias.get("name") or "").strip()
-        if al_name and len(al_name) >= 1:
-            aliases.add(al_name)
+    name = (data.get("name") or "").strip()
+    if not name or data.get("id") != musicbrainz_id:
+        return None
+    aliases = _musicbrainz_artist_names(data)
+    sort_name = (data.get("sort-name") or "").strip()
 
-    # Also add the primary name and any sort-name variants
-    primary = (detail.get("name") or "").strip()
-    if primary:
-        aliases.add(primary)
-    sort_name = (detail.get("sort-name") or "").strip()
-    if sort_name and sort_name != primary:
-        aliases.add(sort_name)
-
-    # Expand with OpenCC script variants (simplified <-> traditional CJK)
-    # MusicBrainz may not return both scripts for all artists
-    expanded: set[str] = set(aliases)
-    for alias in aliases:
-        simplified = _t2s.convert(alias)
-        if simplified and simplified != alias:
-            expanded.add(simplified)
-        traditional = _s2t.convert(alias)
-        if traditional and traditional != alias:
-            expanded.add(traditional)
-
-    logger.debug(
-        "MusicBrainz: %r -> %d aliases (+%d via OpenCC) (mbid=%s)",
-        name, len(aliases), len(expanded) - len(aliases), mbid,
+    expanded = _unique_exact_artist_names(
+        tuple(
+            variant
+            for alias in sorted(aliases)
+            for variant in (alias, _t2s.convert(alias), _s2t.convert(alias))
+        )
     )
-    return expanded
+    return MusicBrainzArtist(
+        musicbrainz_id, name, tuple(alias for alias in expanded if alias != name), sort_name,
+    )

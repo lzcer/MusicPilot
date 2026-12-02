@@ -17,6 +17,8 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
+from musicpilot.core.artist import normalize_artist_name
+
 
 def utc_now() -> datetime:
     return datetime.now(UTC)
@@ -414,10 +416,17 @@ class Artist(TimestampMixin, Base):
     external_ids: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
 
 
+def _normalized_artist_alias(context: Any) -> str:
+    return normalize_artist_name(context.get_current_parameters().get("alias"))
+
+
 class ArtistAlias(TimestampMixin, Base):
     __tablename__ = "artist_aliases"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     artist_id: Mapped[int] = mapped_column(Integer, index=True)
     alias: Mapped[str] = mapped_column(String(512), index=True)
+    normalized_alias: Mapped[str] = mapped_column(
+        String(512), index=True, default=_normalized_artist_alias,
+    )
     source: Mapped[str] = mapped_column(String(64), default="manual")

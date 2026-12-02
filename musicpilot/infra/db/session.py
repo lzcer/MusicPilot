@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from alembic.config import Config
-from sqlalchemy import event
+from sqlalchemy import bindparam, event, select, update
 from sqlalchemy.engine import Connection, make_url
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -19,7 +19,8 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from alembic import command
-from musicpilot.infra.db.models import Base
+from musicpilot.core.artist import normalize_artist_name
+from musicpilot.infra.db.models import ArtistAlias, Base
 
 logger = logging.getLogger(__name__)
 SQLITE_BUSY_TIMEOUT_SECONDS = float(os.getenv("MP_SQLITE_BUSY_TIMEOUT_SECONDS", "60"))
@@ -122,6 +123,16 @@ class Database:
                     "last_synced_song_ids": "JSON NOT NULL DEFAULT '[]'",
                 },
             )
+            await _add_sqlite_columns(
+                conn,
+                "artist_aliases",
+                {"normalized_alias": "VARCHAR(512) NOT NULL DEFAULT ''"},
+            )
+            await conn.exec_driver_sql(
+                "CREATE INDEX IF NOT EXISTS ix_artist_aliases_normalized_alias "
+                "ON artist_aliases (normalized_alias)"
+            )
+            await conn.run_sync(backfill_normalized_artist_aliases)
             await _ensure_media_files_library_path_nullable(conn)
             await conn.exec_driver_sql(
                 "UPDATE media_files SET library_path = NULL WHERE status != 'success'"
@@ -134,6 +145,24 @@ class Database:
     async def session(self) -> AsyncIterator[AsyncSession]:
         async with self.session_factory() as session:
             yield session
+
+
+def backfill_normalized_artist_aliases(connection: Connection) -> None:
+    table = ArtistAlias.__table__
+    rows = connection.execute(
+        select(table.c.id, table.c.alias).where(table.c.normalized_alias == "")
+    )
+    aliases = [
+        {"alias_id": alias_id, "lookup_name": normalize_artist_name(alias)}
+        for alias_id, alias in rows
+    ]
+    if aliases:
+        connection.execute(
+            update(table)
+            .where(table.c.id == bindparam("alias_id"))
+            .values(normalized_alias=bindparam("lookup_name")),
+            aliases,
+        )
 
 
 def _install_sqlite_pragmas(engine: AsyncEngine) -> None:

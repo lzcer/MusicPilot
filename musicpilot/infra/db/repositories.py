@@ -16,6 +16,7 @@ from uuid import uuid4
 from sqlalchemy import String, and_, case, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
+from musicpilot.core.artist_directory import remap_library_path
 from musicpilot.core.defaults import DEFAULT_SEARCH_EXCLUDE_KEYWORDS
 from musicpilot.infra.db.models import (
     AlbumIdentityAnchor,
@@ -3213,6 +3214,10 @@ class SqlAlchemyMediaRepository:
             conditions.append(Artist.id.in_(alias_artist_ids))
         if normalized_values:
             conditions.append(Artist.normalized_name.in_(normalized_values))
+            normalized_alias_artist_ids = select(ArtistAlias.artist_id).where(
+                ArtistAlias.normalized_alias.in_(normalized_values)
+            )
+            conditions.append(Artist.id.in_(normalized_alias_artist_ids))
         if not conditions:
             return []
         async with self.database.session() as session:
@@ -3223,15 +3228,14 @@ class SqlAlchemyMediaRepository:
 
     async def list_artist_alias_owners(
         self,
-        aliases: tuple[str, ...],
+        normalized_aliases: tuple[str, ...],
     ) -> dict[str, tuple[int, ...]]:
-        alias_names = tuple(dict.fromkeys(alias for alias in aliases if alias))
-        if not alias_names:
+        if not normalized_aliases:
             return {}
         async with self.database.session() as session:
             result = await session.execute(
-                select(ArtistAlias.alias, ArtistAlias.artist_id).where(
-                    ArtistAlias.alias.in_(alias_names)
+                select(ArtistAlias.normalized_alias, ArtistAlias.artist_id).where(
+                    ArtistAlias.normalized_alias.in_(normalized_aliases)
                 )
             )
             owners: dict[str, list[int]] = {}
@@ -3264,6 +3268,113 @@ class SqlAlchemyMediaRepository:
             await session.refresh(artist)
             return artist
 
+    async def has_other_artist_with_musicbrainz_id(self, artist_id: int, mbid: str) -> bool:
+        async with self.database.session() as session:
+            result = await session.execute(
+                select(Artist.id).where(
+                    Artist.id != artist_id,
+                    Artist.external_ids["musicbrainz"].as_string() == mbid,
+                ).limit(1)
+            )
+            return result.scalar_one_or_none() is not None
+
+    async def bind_musicbrainz_artist(
+        self,
+        artist_id: int,
+        *,
+        musicbrainz_id: str,
+        name: str,
+        normalized_name: str,
+    ) -> None:
+        async with self.database.session() as session:
+            artist = await session.get(Artist, artist_id)
+            if artist is None or (artist.external_ids or {}).get("musicbrainz"):
+                return
+            previous = artist.name
+            result = await session.execute(
+                select(ArtistAlias).where(
+                    ArtistAlias.artist_id == artist_id,
+                    ArtistAlias.alias.in_((previous, name)),
+                )
+            )
+            aliases = {alias.alias: alias for alias in result.scalars()}
+            previous_alias = aliases.get(previous)
+            if previous != name and (
+                previous_alias is None or previous_alias.source != "user_primary"
+            ):
+                if previous_alias is None:
+                    session.add(
+                        ArtistAlias(
+                            artist_id=artist_id, alias=previous, source="previous_name",
+                        )
+                    )
+                elif previous_alias.source == "primary":
+                    previous_alias.source = "previous_name"
+
+                primary_alias = aliases.get(name)
+                if primary_alias is None:
+                    session.add(
+                        ArtistAlias(
+                            artist_id=artist_id, alias=name, source="primary",
+                        )
+                    )
+                else:
+                    primary_alias.source = "primary"
+                artist.name = name
+                artist.normalized_name = normalized_name
+            artist.external_ids = {**(artist.external_ids or {}), "musicbrainz": musicbrainz_id}
+            await session.commit()
+
+    async def list_artist_names_and_aliases(self) -> list[tuple[int, str, str | None]]:
+        async with self.database.session() as session:
+            result = await session.execute(
+                select(Artist.id, Artist.name, ArtistAlias.alias)
+                .outerjoin(ArtistAlias, ArtistAlias.artist_id == Artist.id)
+            )
+            return list(result.tuples().all())
+
+    async def remap_artist_directory_paths(
+        self,
+        root: Path,
+        directories: dict[Path, Path],
+        directory_keys: dict[str, str],
+        *,
+        include_source_paths: bool,
+    ) -> None:
+        async with self.database.session() as session:
+            media_files = await session.execute(select(MediaFile))
+            for media in media_files.scalars():
+                library_path = remap_library_path(media.library_path, root, directories)
+                if include_source_paths:
+                    source_path = remap_library_path(media.source_path, root, directories)
+                    if source_path is not None:
+                        media.source_path = source_path
+                media.library_path = library_path
+
+            result = await session.execute(select(AlbumIdentityLocation))
+            locations = {
+                (row.media_server_id, row.library_directory_key): row
+                for row in result.scalars()
+            }
+            for (server_id, key), location in tuple(locations.items()):
+                directory, separator, album = key.rpartition("|album:")
+                if not separator:
+                    continue
+                for previous, current in directory_keys.items():
+                    if directory != previous and not directory.startswith(previous + "/"):
+                        continue
+                    replacement = f"{current}{directory[len(previous):]}|album:{album}"
+                    existing = locations.get((server_id, replacement))
+                    if existing is None:
+                        location.library_directory_key = replacement
+                        locations[server_id, replacement] = location
+                    elif existing.anchor_id == location.anchor_id:
+                        await session.delete(location)
+                    else:
+                        raise ValueError(f"Conflicting album directory references: {replacement}")
+                    break
+            await session.commit()
+
     async def update_artist_profile(
         self,
         artist_id: int,
@@ -3276,6 +3387,17 @@ class SqlAlchemyMediaRepository:
             artist = await session.get(Artist, artist_id)
             if artist is None:
                 return None
+            primary_source = "user_primary" if artist.name != name else "primary"
+            if primary_source == "primary":
+                current_primary = await session.execute(
+                    select(ArtistAlias.id).where(
+                        ArtistAlias.artist_id == artist_id,
+                        ArtistAlias.alias == name,
+                        ArtistAlias.source == "user_primary",
+                    ).limit(1)
+                )
+                if current_primary.scalar_one_or_none() is not None:
+                    primary_source = "user_primary"
             artist.name = name
             artist.normalized_name = normalized_name
             await session.execute(delete(ArtistAlias).where(ArtistAlias.artist_id == artist_id))
@@ -3284,7 +3406,12 @@ class SqlAlchemyMediaRepository:
                 alias_name = alias.strip()
                 if not alias_name or alias_name in seen:
                     continue
-                session.add(ArtistAlias(artist_id=artist_id, alias=alias_name, source=source))
+                session.add(
+                    ArtistAlias(
+                        artist_id=artist_id, alias=alias_name,
+                        source=primary_source if alias_name == name else source,
+                    )
+                )
                 seen.add(alias_name)
             await session.commit()
             await session.refresh(artist)
@@ -3437,21 +3564,23 @@ class SqlAlchemyMediaRepository:
                     PlaylistTrack.artist != "",
                 ).distinct()
             )
-            seen: set[str] = set()
-            all_names: list[str] = []
-            for (name,) in media_result.fetchall():
-                if name and name not in seen:
-                    seen.add(name)
-                    all_names.append(name)
-            for (name,) in library_result.fetchall():
-                if name and name not in seen:
-                    seen.add(name)
-                    all_names.append(name)
-            for (name,) in playlist_result.fetchall():
-                if name and name not in seen:
-                    seen.add(name)
-                    all_names.append(name)
-            return all_names
+            album_artist_fields = (
+                MediaFile.metadata_payload["album_artist"].as_string(),
+                MusicLibraryTrack.raw_payload["albumArtist"].as_string(),
+                MusicLibraryTrack.raw_payload["displayAlbumArtist"].as_string(),
+            )
+            names = [
+                name
+                for result in (media_result, library_result, playlist_result)
+                for name in result.scalars()
+                if name
+            ]
+            for field in album_artist_fields:
+                album_artists = await session.execute(
+                    select(field).where(field.isnot(None), field != "").distinct()
+                )
+                names.extend(name for name in album_artists.scalars() if name)
+            return list(dict.fromkeys(names))
 
 
 def _assign_config_fields(row: object, payload: dict[str, Any], fields: tuple[str, ...]) -> None:

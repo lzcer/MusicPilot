@@ -95,6 +95,12 @@ from musicpilot.adapters.music_platforms.spotify import (
     token_expiry,
 )
 from musicpilot.core.artist import ArtistService, normalize_artist_name, split_artist_credit
+from musicpilot.core.artist_directory import (
+    ArtistDirectoryMove,
+    move_artist_directory,
+    plan_artist_directory_moves,
+    remap_library_path,
+)
 from musicpilot.core.directory_monitor import (
     DirectoryMonitorProbeError,
     DirectoryMonitorService,
@@ -284,7 +290,11 @@ from musicpilot.ports.discovery import (
     DiscoveryResourceType,
 )
 from musicpilot.ports.downloader import Downloader, DownloadState, DownloadStatus
-from musicpilot.ports.media_server import MEDIA_SERVER_TRACK_PAGE_SIZE, MediaServerTrack
+from musicpilot.ports.media_server import (
+    MEDIA_SERVER_TRACK_PAGE_SIZE,
+    MediaServerClient,
+    MediaServerTrack,
+)
 from musicpilot.ports.metadata import AlbumIdentity, MediaCandidate, TrackMetadata
 
 _OPENCC_T2S = OpenCC("t2s")
@@ -4786,7 +4796,8 @@ def create_app() -> FastAPI:
 
     @app.delete("/api/artists", response_model=ClearArtistLibraryResponse)
     async def clear_artist_library() -> ClearArtistLibraryResponse:
-        deleted_aliases, deleted_artists = await state.repository.clear_all_artists()
+        async with state.artist_build_lock:
+            deleted_aliases, deleted_artists = await state.artist_service.clear_library()
         state.add_log(
             "artist",
             f"已清空歌手库：删除 {deleted_aliases} 个别名，{deleted_artists} 个歌手。",
@@ -4821,11 +4832,13 @@ def create_app() -> FastAPI:
     @app.patch("/api/artists/{artist_id}", response_model=ArtistResponse)
     async def update_artist(artist_id: int, payload: UpdateArtistRequest) -> ArtistResponse:
         try:
-            artist_info = await state.artist_service.update_artist(
-                artist_id,
-                name=payload.name,
-                aliases=tuple(payload.aliases),
-            )
+            async with state.artist_build_lock:
+                artist_info = await state.artist_service.update_artist(
+                    artist_id,
+                    name=payload.name,
+                    aliases=tuple(payload.aliases),
+                )
+                await _migrate_artist_directories(state, artist_ids={artist_id})
             state.add_log(
                 "artist",
                 f"已更新歌手 {artist_id}: {artist_info.name}",
@@ -4843,11 +4856,12 @@ def create_app() -> FastAPI:
     @app.post("/api/artists/alias", status_code=201)
     async def add_artist_alias(payload: AddArtistAliasRequest) -> dict[str, str]:
         try:
-            await state.artist_service.add_alias(
-                artist_id=payload.artist_id,
-                alias=payload.alias,
-                source=payload.source,
-            )
+            async with state.artist_build_lock:
+                await state.artist_service.add_alias(
+                    artist_id=payload.artist_id,
+                    alias=payload.alias,
+                    source=payload.source,
+                )
             return {"status": "ok"}
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -8154,6 +8168,7 @@ async def _auto_build_artist_library(state: AppState) -> None:
                 state.artist_service.build_library_from_media_files(),
                 timeout=300,
             )
+            await _migrate_artist_directories(state)
             if created:
                 state.add_log(
                     "artist",
@@ -8175,6 +8190,7 @@ async def _run_artist_build(state: AppState) -> None:
         _mark_artist_build_started(state)
         try:
             created = await state.artist_service.build_library_from_media_files()
+            await _migrate_artist_directories(state)
             message = (
                 f"歌手库构建完成：共 {created} 个歌手组。"
                 if created
@@ -8194,6 +8210,134 @@ async def _run_artist_build(state: AppState) -> None:
             state.add_log("artist", f"歌手库构建失败：{exc}", "ERROR")
 
 
+async def _migrate_artist_directories(
+    state: AppState,
+    *,
+    artist_ids: set[int] | None = None,
+    refresh: bool = True,
+) -> dict[Path, Path]:
+    try:
+        async with state.music_library_sync_lock:
+            settings = await state.repository.get_system_settings()
+            config = scraping_config_from_payload(settings)
+            if not config.auto_classify or config.classify_by == "album":
+                return {}
+            configured_root = (
+                config.source_directory if config.mode == "source" else config.mapped_directory
+            )
+            if configured_root is None:
+                return {}
+            root = configured_root.expanduser().resolve()
+            if not root.is_dir():
+                return {}
+
+            tracks = [
+                (
+                    track.path,
+                    track.artist,
+                    _optional_string((track.raw_payload or {}).get("albumArtist"))
+                    or _optional_string((track.raw_payload or {}).get("displayAlbumArtist")),
+                )
+                for track in await state.repository.list_music_library_tracks()
+                if track.path
+            ]
+            tracks.extend(
+                (
+                    media.library_path,
+                    media.artist,
+                    _optional_string((media.metadata_payload or {}).get("album_artist")),
+                )
+                for media in await state.repository.list_media_files()
+                if media.status == "success" and media.library_path
+            )
+            moves, skipped = await asyncio.to_thread(
+                plan_artist_directory_moves,
+                root,
+                tracks,
+                await state.repository.list_artist_names_and_aliases(),
+                classify_by_album=config.classify_by == "artist_album",
+                artist_ids=artist_ids,
+            )
+            for directory, reason in skipped:
+                state.add_log("artist", f"跳过歌手目录迁移 {directory}：{reason}", "WARNING")
+            if not moves:
+                return {}
+
+            completed: list[ArtistDirectoryMove] = []
+            migrated: dict[Path, Path] = {}
+            cancellation: asyncio.CancelledError | None = None
+            try:
+                for previous, target in moves.items():
+                    try:
+                        completed.append(move_artist_directory(previous, target))
+                    except OSError as exc:
+                        state.add_log("artist", f"跳过歌手目录迁移 {previous}：{exc}", "WARNING")
+                    else:
+                        migrated[previous] = target
+                if migrated:
+                    directory_keys = {
+                        _album_identity_location_key(previous, "").split("|album:", 1)[0]:
+                        _album_identity_location_key(target, "").split("|album:", 1)[0]
+                        for previous, target in migrated.items()
+                    }
+                    write_paths = asyncio.create_task(
+                        state.repository.remap_artist_directory_paths(
+                            root,
+                            migrated,
+                            directory_keys,
+                            include_source_paths=config.mode == "source",
+                        )
+                    )
+                    try:
+                        await asyncio.shield(write_paths)
+                    except asyncio.CancelledError as exc:
+                        await write_paths
+                        cancellation = exc
+            except BaseException:
+                for move in reversed(completed):
+                    move.rollback()
+                raise
+            if cancellation is not None:
+                raise cancellation
+
+        if migrated:
+            state.add_log("artist", f"已迁移 {len(migrated)} 个歌手目录。", "INFO")
+            if refresh:
+                await _refresh_music_library_after_change(
+                    state, "歌手目录迁移", wait_for_scan=True,
+                )
+        return migrated
+    except Exception as exc:  # noqa: BLE001
+        state.add_log("artist", f"歌手目录迁移失败：{exc}", "ERROR")
+        return {}
+
+
+async def _migrate_scraped_artist_directories(
+    state: AppState,
+    summary: ScrapingSummary,
+    artist_ids: set[int],
+    *,
+    refresh: bool,
+) -> tuple[ScrapingSummary, bool]:
+    if not artist_ids:
+        return summary, False
+    moves = await _migrate_artist_directories(state, artist_ids=artist_ids, refresh=refresh)
+    if not moves:
+        return summary, False
+    root = next(iter(moves)).parent
+
+    def remap_result(item: ScrapingFileResult) -> ScrapingFileResult:
+        if item.library_path is None:
+            return item
+        path = remap_library_path(str(item.library_path), root, moves)
+        return dataclasses.replace(item, library_path=Path(path)) if path else item
+
+    return dataclasses.replace(
+        summary,
+        results=tuple(remap_result(item) for item in summary.results),
+    ), True
+
+
 def _mark_artist_build_started(state: AppState) -> None:
     state.artist_build_started_at = datetime.now(UTC)
     state.artist_build_finished_at = None
@@ -8210,7 +8354,14 @@ async def _ensure_artist_from_metadata(
     metadata: TrackMetadata,
     *,
     context: str,
+    changed_artist_ids: set[int] | None = None,
 ) -> None:
+    async def name_changed(artist_id: int) -> None:
+        if changed_artist_ids is None:
+            await _migrate_artist_directories(state, artist_ids={artist_id})
+        else:
+            changed_artist_ids.add(artist_id)
+
     artists: list[str] = []
     seen: set[str] = set()
     for credit in (metadata.artist, metadata.album_artist):
@@ -8224,7 +8375,11 @@ async def _ensure_artist_from_metadata(
         return
     for artist in artists:
         try:
-            await state.artist_service.ensure_artist(artist, source="scraping")
+            await state.artist_service.ensure_artist(
+                artist,
+                source="scraping",
+                on_name_changed=name_changed,
+            )
         except Exception as exc:  # noqa: BLE001
             state.add_log(
                 "artist",
@@ -9424,9 +9579,14 @@ def _library_storage_error_snapshot(
     }
 
 
-async def _sync_music_library_after_refresh(state: AppState) -> None:
-    await asyncio.sleep(MUSIC_LIBRARY_SYNC_AFTER_REFRESH_DELAY_SECONDS)
+async def _sync_music_library_after_refresh(
+    state: AppState, scan_client: MediaServerClient | None = None,
+) -> None:
     try:
+        if scan_client is None:
+            await asyncio.sleep(MUSIC_LIBRARY_SYNC_AFTER_REFRESH_DELAY_SECONDS)
+        else:
+            await scan_client.wait_for_scan()
         await _sync_music_library_from_media_server(state)
     except Exception as exc:  # noqa: BLE001
         state.add_log("library", f"Music library sync after refresh failed: {exc}", "ERROR")
@@ -9435,6 +9595,8 @@ async def _sync_music_library_after_refresh(state: AppState) -> None:
 async def _refresh_music_library_after_change(
     state: AppState,
     reason: str,
+    *,
+    wait_for_scan: bool = False,
 ) -> bool:
     try:
         server = await state.repository.default_media_server()
@@ -9459,7 +9621,7 @@ async def _refresh_music_library_after_change(
         f"Media library refresh requested: reason={reason}",
     )
     sync_task = asyncio.create_task(
-        _sync_music_library_after_refresh(state),
+        _sync_music_library_after_refresh(state, client if wait_for_scan else None),
         name="musicpilot-music-library-sync-after-refresh",
     )
     state._background_tasks.add(sync_task)
@@ -11432,13 +11594,9 @@ async def _scrape_manual_source_files(
         and (media_file_size := _file_size_or_none(item.library_path)) is not None
     )
 
+    changed_artist_ids: set[int] = set()
+
     async def record_file_result(item: ScrapingFileResult) -> None:
-        if item.status in {"success", "skipped"}:
-            await _ensure_artist_from_metadata(
-                state,
-                item.metadata,
-                context=f"{source} scraping {item.source_path}",
-            )
         await state.repository.record_scraping_result(
             torrent_hash=None,
             source_path=item.source_path,
@@ -11449,6 +11607,13 @@ async def _scrape_manual_source_files(
             status=item.status,
             error_message=item.error_message,
         )
+        if item.status in {"success", "skipped"}:
+            await _ensure_artist_from_metadata(
+                state,
+                item.metadata,
+                context=f"{source} scraping {item.source_path}",
+                changed_artist_ids=changed_artist_ids,
+            )
         state.add_log(
             "metadata",
             _scraping_file_log_message(task_name, item),
@@ -11494,6 +11659,9 @@ async def _scrape_manual_source_files(
         )
     else:
         summary = await run_scrape()
+    summary, directories_migrated = await _migrate_scraped_artist_directories(
+        state, summary, changed_artist_ids, refresh=False,
+    )
     state.add_log(
         "metadata",
         f"{source.title()} scraping completed for "
@@ -11502,10 +11670,11 @@ async def _scrape_manual_source_files(
         f"failed={summary.failed_files}, "
         f"skipped={sum(1 for item in summary.results if item.status == 'skipped')}",
     )
-    if any(item.status == "success" for item in summary.results):
+    if directories_migrated or any(item.status == "success" for item in summary.results):
         await _refresh_music_library_after_change(
             state,
             f"{source} organization, task={task_name}",
+            wait_for_scan=directories_migrated,
         )
     return summary
 
@@ -11916,13 +12085,9 @@ async def _scrape_download_for_task(
     payload = dict(task.payload or {})
     payload["scraping_completed"] = True
     await state.repository.update_download_task(task.id, payload=payload)
+    changed_artist_ids: set[int] = set()
+
     for item in summary.results:
-        if item.status in {"success", "skipped"}:
-            await _ensure_artist_from_metadata(
-                state,
-                item.metadata,
-                context=f"download scraping {task.name}",
-            )
         await state.repository.record_scraping_result(
             torrent_hash=task.torrent_hash,
             source_path=item.source_path,
@@ -11933,11 +12098,21 @@ async def _scrape_download_for_task(
             status=item.status,
             error_message=item.error_message,
         )
+        if item.status in {"success", "skipped"}:
+            await _ensure_artist_from_metadata(
+                state,
+                item.metadata,
+                context=f"download scraping {task.name}",
+                changed_artist_ids=changed_artist_ids,
+            )
         state.add_log(
             "metadata",
             _scraping_file_log_message(task.name, item),
             "WARNING" if item.status == "failed" else "INFO",
         )
+    summary, _ = await _migrate_scraped_artist_directories(
+        state, summary, changed_artist_ids, refresh=True,
+    )
     state.add_log(
         "metadata",
         "Scraping completed for "
@@ -11970,13 +12145,9 @@ async def _organize_manual_source_file(
     library_tracks, media_history = await _scraping_library_snapshots(state)
     album_identity_acquirer = await _album_identity_lease_acquirer(state, config)
 
+    changed_artist_ids: set[int] = set()
+
     async def record_file_result(result: ScrapingFileResult) -> None:
-        if result.status in {"success", "skipped"}:
-            await _ensure_artist_from_metadata(
-                state,
-                result.metadata,
-                context=f"manual file organize {task_name}",
-            )
         await state.repository.record_scraping_result(
             torrent_hash=None,
             source_path=result.source_path,
@@ -11987,6 +12158,13 @@ async def _organize_manual_source_file(
             status=result.status,
             error_message=result.error_message,
         )
+        if result.status in {"success", "skipped"}:
+            await _ensure_artist_from_metadata(
+                state,
+                result.metadata,
+                context=f"manual file organize {task_name}",
+                changed_artist_ids=changed_artist_ids,
+            )
         state.add_log(
             "metadata",
             _scraping_file_log_message(task_name, result),
@@ -12009,16 +12187,20 @@ async def _organize_manual_source_file(
             {source_file: inferred_metadata} if inferred_metadata is not None else None
         ),
     )
+    summary, directories_migrated = await _migrate_scraped_artist_directories(
+        state, summary, changed_artist_ids, refresh=False,
+    )
     state.add_log(
         "metadata",
         "Manual file organization completed: "
         f"file={source_file}, candidates={len(candidates)}, "
         f"failed={summary.failed_files}",
     )
-    if any(item.status == "success" for item in summary.results):
+    if directories_migrated or any(item.status == "success" for item in summary.results):
         refresh_accepted = await _refresh_music_library_after_change(
             state,
             f"manual file organization, task={task_name}",
+            wait_for_scan=directories_migrated,
         )
         if refresh_accepted and trigger_source == "directory_monitor":
             refreshed_at = datetime.now(UTC)
@@ -12063,13 +12245,9 @@ async def _organize_download_task_item(
     cached_metadata = {source_file: candidates} if candidates else {}
     album_identity_acquirer = await _album_identity_lease_acquirer(state, config)
 
+    changed_artist_ids: set[int] = set()
+
     async def record_file_result(result: ScrapingFileResult) -> None:
-        if result.status in {"success", "skipped"}:
-            await _ensure_artist_from_metadata(
-                state,
-                result.metadata,
-                context=f"download file organize {task_name}",
-            )
         await state.repository.record_scraping_result(
             torrent_hash=task.torrent_hash,
             source_path=result.source_path,
@@ -12080,6 +12258,13 @@ async def _organize_download_task_item(
             status=result.status,
             error_message=result.error_message,
         )
+        if result.status in {"success", "skipped"}:
+            await _ensure_artist_from_metadata(
+                state,
+                result.metadata,
+                context=f"download file organize {task_name}",
+                changed_artist_ids=changed_artist_ids,
+            )
         state.add_log(
             "metadata",
             _scraping_file_log_message(task_name, result),
@@ -12110,6 +12295,9 @@ async def _organize_download_task_item(
             status="organize_failed",
             last_error=str(exc) or exc.__class__.__name__,
         )
+    summary, _ = await _migrate_scraped_artist_directories(
+        state, summary, changed_artist_ids, refresh=True,
+    )
     result = summary.results[0] if summary.results else None
     if result is None:
         return await state.repository.update_download_task_item(

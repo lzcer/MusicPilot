@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 from collections.abc import AsyncGenerator
@@ -154,6 +155,19 @@ class NavidromeMediaServerClient:
         async with httpx.AsyncClient(base_url=self.base_url, timeout=30) as client:
             response = await client.get("/rest/startScan.view", params=self._params())
             _validate_navidrome_scan_response(response)
+
+    async def wait_for_scan(self) -> None:
+        async with asyncio.timeout(300):
+            async with httpx.AsyncClient(base_url=self.base_url, timeout=30) as client:
+                while True:
+                    await asyncio.sleep(2)
+                    response = await client.get("/rest/getScanStatus.view", params=self._params())
+                    body = _validate_navidrome_json_response(response)
+                    status = body.get("scanStatus")
+                    if not isinstance(status, dict) or not isinstance(status.get("scanning"), bool):
+                        raise RuntimeError("Navidrome response is missing scan status.")
+                    if not status["scanning"]:
+                        return
 
     async def get_playlist(self, *, name: str) -> MediaServerPlaylist | None:
         async with httpx.AsyncClient(base_url=self.base_url, timeout=30) as client:
