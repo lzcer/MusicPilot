@@ -9,6 +9,7 @@ const {
   systemTasks,
   selectedSystemTaskIds,
   systemTasksLoading,
+  failedSystemTasksClearing,
   systemTasksInterrupting,
   interruptibleSystemTaskIds,
   allSystemTasksSelected,
@@ -16,6 +17,7 @@ const {
   systemTasksDialogTitle,
   systemTaskInterruptButtonText,
   loadSystemTasks,
+  clearFailedSystemTasks,
   canInterruptSystemTask,
   interruptSystemTask,
   interruptSelectedSystemTasks,
@@ -37,11 +39,24 @@ const {
             color="primary"
             variant="tonal"
             :loading="systemTasksLoading"
+            :disabled="failedSystemTasksClearing"
             @click="loadSystemTasks()"
           >
             刷新
           </v-btn>
           <v-btn
+            v-if="systemTaskStatus === 'FAILED'"
+            prepend-icon="mdi-delete-sweep"
+            color="warning"
+            variant="tonal"
+            :disabled="!systemTasks.length || systemTasksLoading"
+            :loading="failedSystemTasksClearing"
+            @click="clearFailedSystemTasks"
+          >
+            清空失败队列
+          </v-btn>
+          <v-btn
+            v-else
             prepend-icon="mdi-stop-circle-outline"
             color="warning"
             variant="tonal"
@@ -56,7 +71,7 @@ const {
         <ScrollableTable class="fixed-table system-task-table" :min-width="1240">
           <thead>
             <tr>
-              <th class="select-cell">
+              <th v-if="systemTaskStatus !== 'FAILED'" class="select-cell">
                 <v-checkbox
                   v-model="allSystemTasksSelected"
                   :disabled="!interruptibleSystemTaskIds.length"
@@ -73,17 +88,17 @@ const {
               <th class="system-task-time-col">可执行时间</th>
               <th class="system-task-time-col">创建时间</th>
               <th class="system-task-error-col">错误</th>
-              <th class="system-task-action-col">操作</th>
+              <th v-if="systemTaskStatus !== 'FAILED'" class="system-task-action-col">操作</th>
             </tr>
           </thead>
           <tbody>
             <tr v-if="!systemTasks.length">
-              <td colspan="10" class="empty-cell" role="status">
+              <td :colspan="systemTaskStatus === 'FAILED' ? 8 : 10" class="empty-cell" role="status">
                 {{ systemTasksLoading ? '正在加载队列任务' : '暂无队列任务' }}
               </td>
             </tr>
             <tr v-for="task in systemTasks" :key="task.id">
-              <td class="select-cell">
+              <td v-if="systemTaskStatus !== 'FAILED'" class="select-cell">
                 <v-checkbox
                   v-if="canInterruptSystemTask(task)"
                   v-model="selectedSystemTaskIds"
@@ -112,7 +127,7 @@ const {
               <td>
                 <TruncatedTableCell :value="task.error_message || '-'" />
               </td>
-              <td class="table-actions">
+              <td v-if="systemTaskStatus !== 'FAILED'" class="table-actions">
                 <v-btn
                   icon="mdi-stop-circle-outline"
                   color="warning"

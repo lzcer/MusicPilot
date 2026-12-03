@@ -85,7 +85,7 @@ async function request(url: string, options: RequestInit, parseBody = true) {
       signal: controller.signal,
       headers: { 'Content-Type': 'application/json', ...options.headers }
     })
-    if (!response.ok) {
+    if (!response.ok || isHtmlResponse(response)) {
       const error = await responseError(response)
       if (response.status === 401 && !url.startsWith('/api/auth/')) {
         for (const listener of unauthorizedListeners) listener()
@@ -136,8 +136,24 @@ export async function readError(response: Response) {
   return (await responseError(response)).message
 }
 
+function isHtmlResponse(response: Response) {
+  const contentType = response.headers.get('Content-Type')?.split(';', 1)[0].trim().toLowerCase()
+  return contentType === 'text/html' || contentType === 'application/xhtml+xml'
+}
+
+function htmlResponseError(status: number) {
+  const message = [502, 503, 504].includes(status)
+    ? `服务暂时不可用（HTTP ${status}），请稍后重试。`
+    : `服务返回了异常页面（HTTP ${status}），请稍后重试。`
+  return { message, detail: null }
+}
+
 async function responseError(response: Response) {
+  if (isHtmlResponse(response)) return htmlResponseError(response.status)
   const text = await response.text()
+  if (/^\s*(?:<!doctype\s+html\b|<html[\s>])/i.test(text)) {
+    return htmlResponseError(response.status)
+  }
   if (!text) return { message: response.statusText, detail: null }
   try {
     const data = JSON.parse(text) as { detail?: unknown; message?: unknown }

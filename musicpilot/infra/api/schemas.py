@@ -335,6 +335,10 @@ class SystemTaskResponse(BaseModel):
     updated_at: datetime
 
 
+class SystemTaskClearFailedResponse(BaseModel):
+    cleared_count: int
+
+
 class SystemTaskInterruptRequest(BaseModel):
     ids: list[int] = Field(min_length=1)
 

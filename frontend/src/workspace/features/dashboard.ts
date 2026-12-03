@@ -1,4 +1,4 @@
-import { api } from '../../api'
+import { api, invalidateQueries } from '../../api'
 import { onScopeDispose, watch } from 'vue'
 import type { WorkspaceState } from '../state'
 import type { WorkspaceActions } from '../actions'
@@ -21,12 +21,14 @@ export function createDashboardActions(
     selectedSystemTaskIds,
     systemTaskRefreshPending,
     systemTasksLoading,
+    failedSystemTasksClearing,
     systemTasks,
     systemTaskTimer,
     interruptibleSystemTaskIds,
     systemTasksInterrupting
   } = state
 
+  let dashboardRequestId = 0
   let taskRequestId = 0
   let taskController: AbortController | undefined
 
@@ -48,20 +50,22 @@ export function createDashboardActions(
   onScopeDispose(cancelTaskRequest)
 
   async function loadDashboard(silent = false) {
+    const requestId = ++dashboardRequestId
     if (!silent) {
       dashboardLoading.value = true
     }
     try {
-      dashboard.value = await api<DashboardSummary>('/api/dashboard')
+      const summary = await api<DashboardSummary>('/api/dashboard')
+      if (requestId === dashboardRequestId) dashboard.value = summary
     } catch (error) {
-      if (!silent) {
+      if (!silent && requestId === dashboardRequestId) {
         actions.notify(
           error instanceof Error ? error.message : '仪表盘加载失败',
           'error'
         )
       }
     } finally {
-      if (!silent) {
+      if (requestId === dashboardRequestId) {
         dashboardLoading.value = false
       }
     }
@@ -130,6 +134,7 @@ export function createDashboardActions(
         stopSystemTaskPolling()
         return
       }
+      if (failedSystemTasksClearing.value) return
       void Promise.all([loadSystemTasks(true), loadDashboard(true)]).catch(
         () => undefined
       )
@@ -139,6 +144,29 @@ export function createDashboardActions(
   function stopSystemTaskPolling() {
     window.clearInterval(systemTaskTimer.value)
     systemTaskTimer.value = undefined
+  }
+
+  async function clearFailedSystemTasks() {
+    if (systemTaskStatus.value !== 'FAILED' || failedSystemTasksClearing.value) return
+    failedSystemTasksClearing.value = true
+    try {
+      const result = await api<{ cleared_count: number }>('/api/system-tasks/clear-failed', {
+        method: 'POST'
+      })
+      invalidateQueries(['/api/dashboard'])
+      const refreshes = [loadDashboard(true)]
+      if (systemTasksDialog.value && systemTaskStatus.value === 'FAILED') {
+        cancelTaskRequest()
+        systemTasks.value = []
+        refreshes.push(loadSystemTasks())
+      }
+      await Promise.all(refreshes)
+      actions.notify(result.cleared_count ? `已清空 ${result.cleared_count} 个失败任务` : '暂无失败任务')
+    } catch (error) {
+      actions.notify(error instanceof Error ? error.message : '清空失败队列失败', 'error')
+    } finally {
+      failedSystemTasksClearing.value = false
+    }
   }
 
   function syncSelectedSystemTaskIds() {
@@ -205,6 +233,7 @@ export function createDashboardActions(
     loadDashboard,
     openSystemTasks,
     loadSystemTasks,
+    clearFailedSystemTasks,
     startSystemTaskPolling,
     stopSystemTaskPolling,
     syncSelectedSystemTaskIds,

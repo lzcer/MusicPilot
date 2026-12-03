@@ -770,12 +770,24 @@ class SqlAlchemyMediaRepository:
             statement = select(SystemTask)
             if status is not None:
                 statement = statement.where(SystemTask.status == status)
+            if status == "FAILED":
+                statement = statement.where(SystemTask.failure_dismissed_at.is_(None))
             result = await session.execute(
                 statement
                 .order_by(SystemTask.priority.desc(), SystemTask.created_at, SystemTask.id)
                 .limit(limit)
             )
             return list(result.scalars().all())
+
+    async def clear_failed_system_tasks(self) -> int:
+        async with self.database.session() as session:
+            result = await session.execute(
+                update(SystemTask)
+                .where(SystemTask.status == "FAILED", SystemTask.failure_dismissed_at.is_(None))
+                .values(failure_dismissed_at=datetime.now(UTC))
+            )
+            await session.commit()
+            return int(result.rowcount or 0)
 
     async def list_system_tasks_by_ids(self, task_ids: list[int]) -> list[SystemTask]:
         ids = sorted(set(task_ids))
@@ -2776,6 +2788,7 @@ class SqlAlchemyMediaRepository:
             task_status_rows = await session.execute(
                 select(SystemTask.status, func.count())
                 .select_from(SystemTask)
+                .where(SystemTask.failure_dismissed_at.is_(None))
                 .group_by(SystemTask.status)
             )
             slow_task_threshold = datetime.now(UTC) - timedelta(seconds=SLOW_SYSTEM_TASK_SECONDS)

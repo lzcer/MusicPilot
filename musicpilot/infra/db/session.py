@@ -125,6 +125,11 @@ class Database:
             )
             await _add_sqlite_columns(
                 conn,
+                "system_tasks",
+                {"failure_dismissed_at": "DATETIME"},
+            )
+            await _add_sqlite_columns(
+                conn,
                 "artist_aliases",
                 {"normalized_alias": "VARCHAR(512) NOT NULL DEFAULT ''"},
             )

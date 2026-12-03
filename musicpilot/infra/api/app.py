@@ -259,6 +259,7 @@ from musicpilot.infra.api.schemas import (
     SubscriptionResponse,
     SystemSettingsRequest,
     SystemSettingsResponse,
+    SystemTaskClearFailedResponse,
     SystemTaskInterruptRequest,
     SystemTaskInterruptResponse,
     SystemTaskResponse,
@@ -2594,6 +2595,11 @@ def create_app() -> FastAPI:
         else:
             tasks = await state.repository.list_system_tasks(status=status, limit=limit)
         return [_system_task_response(item) for item in tasks]
+
+    @app.post("/api/system-tasks/clear-failed", response_model=SystemTaskClearFailedResponse)
+    async def clear_failed_system_tasks() -> SystemTaskClearFailedResponse:
+        cleared_count = await state.repository.clear_failed_system_tasks()
+        return SystemTaskClearFailedResponse(cleared_count=cleared_count)
 
     @app.post("/api/system-tasks/interrupt", response_model=SystemTaskInterruptResponse)
     async def interrupt_system_tasks(

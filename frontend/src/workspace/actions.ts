@@ -56,6 +56,7 @@ export interface WorkspaceActions {
   loadDashboard(silent?: boolean): Promise<void>
   openSystemTasks(status: SystemTaskStatus): Promise<void>
   loadSystemTasks(silent?: boolean): Promise<void>
+  clearFailedSystemTasks(): Promise<void>
   startSystemTaskPolling(): void
   stopSystemTaskPolling(): void
   syncSelectedSystemTaskIds(): void

@@ -478,6 +478,8 @@ export function createWorkspaceState(actions: WorkspaceActions) {
 
   const systemTasksLoading = ref(false)
 
+  const failedSystemTasksClearing = ref(false)
+
   const systemTasksInterrupting = ref(false)
 
   const downloadDeleteDialog = ref(false)
@@ -1437,6 +1439,7 @@ export function createWorkspaceState(actions: WorkspaceActions) {
     deleteDialog,
     downloadItemsDialog,
     systemTasksLoading,
+    failedSystemTasksClearing,
     systemTasksInterrupting,
     downloadDeleteDialog,
     mediaDeleteDialog,
