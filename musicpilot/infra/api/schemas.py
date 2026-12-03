@@ -979,6 +979,12 @@ class ArtistListItemResponse(ArtistResponse):
     song_count: int
 
 
+class ArtistOptionResponse(BaseModel):
+    id: int
+    name: str
+    aliases: list[str]
+
+
 class ArtistPageResponse(BaseModel):
     items: list[ArtistListItemResponse]
     total: int

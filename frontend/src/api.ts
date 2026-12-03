@@ -39,7 +39,7 @@ function invalidateMutation(url: string) {
     playlists: ['playlists', 'music-library', 'downloads', 'dashboard'],
     'music-platforms': ['music-platforms', 'playlists'],
     'music-library': ['music-library', 'artists', 'playlists', 'dashboard'],
-    artists: ['artists', 'music-library'],
+    artists: ['artists', 'music-library', 'playlists'],
     downloads: ['downloads', 'media', 'playlists', 'dashboard'],
     media: ['media', 'files', 'music-library', 'playlists', 'dashboard'],
     files: ['files', 'media', 'music-library', 'playlists', 'dashboard']

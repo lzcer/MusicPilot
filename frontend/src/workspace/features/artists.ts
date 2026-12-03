@@ -175,9 +175,11 @@ export function createArtistsActions(state: WorkspaceState, actions: WorkspaceAc
           source_id: artistMergeForm.value.source_id
         })
       })
-      await loadArtists()
       artistMergeDialog.value = false
       actions.notify(`已合并：${result.name}`)
+      await loadArtists().catch((error) =>
+        actions.notify(error instanceof Error ? error.message : '歌手库刷新失败', 'error')
+      )
     } catch (error) {
       actions.notify(error instanceof Error ? error.message : '合并失败', 'error')
     }

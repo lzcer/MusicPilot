@@ -46,6 +46,12 @@ class MusicBrainzArtist:
     sort_name: str
 
 
+@dataclass(frozen=True, slots=True)
+class ArtistLibraryBuildResult:
+    created: int
+    affected_names: frozenset[str]
+
+
 def normalize_artist_name(name: str | None) -> str:
     """Normalize an artist name for comparison.
 
@@ -346,14 +352,14 @@ class ArtistService:
                 return cast(tuple[int, int], result)
 
     async def merge_artists(self, target_id: int, source_id: int) -> ArtistInfo:
-        """Merge source artist into target artist.
-
-        All aliases of source are reassigned to target.
-        The source artist record is deleted.
-        """
-        await self._repo.reassign_aliases(source_id, target_id)
-        await self._repo.delete_artist(source_id)
-        return await self._get_artist_info(target_id)
+        async with (
+            self._musicbrainz_enrichment_lock,
+            self._local_artist_creation_lock,
+            self._alias_write_lock,
+        ):
+            await self._repo.merge_artist_records(target_id, (source_id,))
+            self._musicbrainz_enriched_artist_ids.discard(source_id)
+            return await self._get_artist_info(target_id)
 
     async def update_artist(
         self,
@@ -405,28 +411,19 @@ class ArtistService:
     async def build_library_from_media_files(
         self,
         user_agent: str | None = None,
-    ) -> int:
-        """Auto-populate artist database from existing MediaFile records.
-
-        Scans all distinct artist values from media_files, music_library_tracks,
-        and playlist_tracks, groups them by identity candidates, then processes
-        each group incrementally:
-
-        New local entries start with a name from the library. MusicBrainz
-        enrichment confirms the identity, imports aliases, and sets the default
-        canonical name once.
-
-        Returns the number of artist groups created.
-        """
+    ) -> ArtistLibraryBuildResult:
+        """Build local artist identities and confirm them against MusicBrainz."""
         raw_names = await self._repo.list_distinct_artists()
         if not raw_names:
             logger.info("No existing artists found to build library from.")
-            return 0
+            return ArtistLibraryBuildResult(0, frozenset())
 
         identity_groups = _group_artist_identity_names(raw_names)
 
         created = 0
         skipped = 0
+        affected_names: set[str] = set()
+        agent = user_agent or self._musicbrainz_user_agent
         async with httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=5.0)) as client:
             enriched_artist_ids: set[int] = set()
             group_count = len(identity_groups)
@@ -452,21 +449,28 @@ class ArtistService:
                 if i > 0:
                     await asyncio.sleep(1)
                 musicbrainz_artist = await _lookup_musicbrainz_artist(
-                    client,
-                    artist,
-                    lookup_name,
-                    user_agent or self._musicbrainz_user_agent,
+                    client, artist, lookup_name, agent,
                 )
-                if musicbrainz_artist and await self._apply_musicbrainz_artist(
-                    artist.id, musicbrainz_artist,
-                ):
+                if musicbrainz_artist is None:
+                    if artist.musicbrainz_id:
+                        affected_names.update((artist.name, *artist.aliases))
+                    continue
+                merged = await self._merge_musicbrainz_duplicates(
+                    client, artist, musicbrainz_artist, agent,
+                )
+                if merged is not None:
+                    enriched_artist_ids.add(merged.id)
+                    affected_names.update((merged.name, *merged.aliases))
+                elif await self._apply_musicbrainz_artist(artist.id, musicbrainz_artist):
                     enriched_artist_ids.add(artist.id)
+                    enriched = await self._get_artist_info(artist.id)
+                    affected_names.update((enriched.name, *enriched.aliases))
 
         logger.info(
             "Artist build done: %d created, %d skipped (from %d names, %d groups)",
             created, skipped, len(raw_names), group_count,
         )
-        return created
+        return ArtistLibraryBuildResult(created, frozenset(affected_names))
 
     async def add_alias(self, artist_id: int, alias: str, source: str = "user") -> None:
         """Add an alias to an existing artist."""
@@ -500,7 +504,8 @@ class ArtistService:
                 local_names = artist_identity_candidates(artist.name)
                 if not any(normalize_artist_name(name) in verified_names for name in local_names):
                     return False
-                if await self._repo.has_other_artist_with_musicbrainz_id(artist_id, match.id):
+                bound_artists = await self._repo.list_artists_by_musicbrainz_id(match.id)
+                if any(bound.id != artist_id for bound in bound_artists):
                     return False
 
             await self._add_aliases_safely_locked(
@@ -519,6 +524,79 @@ class ArtistService:
                 normalized_name=normalize_artist_name(match.name),
             )
             return True
+
+    async def _merge_musicbrainz_duplicates(
+        self,
+        client: httpx.AsyncClient,
+        artist: ArtistInfo,
+        match: MusicBrainzArtist,
+        user_agent: str,
+    ) -> ArtistInfo | None:
+        names = (match.name, *match.aliases)
+        verified_names = {normalize_artist_name(name) for name in names}
+        candidates = await self._find_identity_artists(_identity_candidates_for_names(names))
+        independently_verified: dict[int, str] = {}
+        for candidate in candidates:
+            if candidate.id == artist.id or (candidate.external_ids or {}).get("musicbrainz"):
+                continue
+            if not any(
+                normalize_artist_name(name) in verified_names
+                for name in artist_identity_candidates(candidate.name)
+            ):
+                continue
+            await asyncio.sleep(1)
+            detail = await _lookup_musicbrainz_artist(
+                client,
+                ArtistInfo(candidate.id, candidate.name, candidate.normalized_name, ()),
+                candidate.name,
+                user_agent,
+            )
+            if detail is not None and detail.id == match.id:
+                independently_verified[candidate.id] = candidate.name
+
+        async with (
+            self._musicbrainz_enrichment_lock,
+            self._local_artist_creation_lock,
+            self._alias_write_lock,
+        ):
+            current = await self._repo.get_artist(artist.id)
+            if current is None or current.name != artist.name:
+                return None
+            current_mbid = (current.external_ids or {}).get("musicbrainz")
+            if current_mbid not in (None, "", match.id):
+                return None
+            bound = {
+                row.id: row for row in await self._repo.list_artists_by_musicbrainz_id(match.id)
+            }
+            duplicates = {**bound, current.id: current}
+            for artist_id, verified_name in independently_verified.items():
+                row = await self._repo.get_artist(artist_id)
+                if row is not None and row.name == verified_name and not (
+                    row.external_ids or {}
+                ).get("musicbrainz"):
+                    duplicates[row.id] = row
+            if len(duplicates) < 2:
+                return None
+
+            canonical_matches = await self._find_identity_artists(
+                artist_identity_candidates(match.name)
+            )
+            if any(row.id not in duplicates for row in canonical_matches):
+                return None
+            target = min(
+                duplicates.values(),
+                key=lambda row: (row.id not in bound, row.name != match.name, row.id),
+            )
+            sources = tuple(sorted(duplicates.keys() - {target.id}))
+            await self._repo.merge_artist_records(
+                target.id, sources, musicbrainz_id=match.id, canonical_name=match.name,
+            )
+            self._musicbrainz_enriched_artist_ids.difference_update(sources)
+            await self._add_aliases_safely_locked(
+                target.id, tuple((name, "musicbrainz") for name in (*names, match.sort_name)),
+            )
+            logger.info("Merged MusicBrainz artist %s: %s -> %s", match.id, sources, target.id)
+            return await self._get_artist_info(target.id)
 
     async def list_artists(self) -> list[ArtistInfo]:
         """List all artists with their aliases."""
@@ -735,14 +813,22 @@ class ArtistService:
         lookup_name: str,
         library_revision: int,
     ) -> ArtistInfo:
-        if library_revision == self._library_revision:
-            if artist.id in self._musicbrainz_enriched_artist_ids:
-                return artist
         async with self._musicbrainz_enrichment_lock:
             if library_revision != self._library_revision:
                 raise RuntimeError("Artist library was cleared during enrichment.")
             if artist.id in self._musicbrainz_enriched_artist_ids:
                 return await self._get_artist_info(artist.id)
+            if await self._repo.get_artist(artist.id) is None:
+                candidates = artist_identity_candidates(artist.name)
+                matches = await self._find_identity_artists(candidates)
+                if not matches:
+                    raise ValueError("Artist not found")
+                target = self._select_identity_artist(
+                    matches, candidates=candidates, fallback=artist.name,
+                )
+                artist = await self._get_artist_info(target.id)
+                if artist.id in self._musicbrainz_enriched_artist_ids:
+                    return artist
             loop = asyncio.get_running_loop()
             delay = 1.0 - (loop.time() - self._last_musicbrainz_enrichment_at)
             if delay > 0:

@@ -327,6 +327,7 @@ function restoreArtistTracksFocus() {
 }
 .alias-list {
   gap: 6px;
+  padding-block: 8px;
 }
 .alias-chip {
   max-width: 100%;

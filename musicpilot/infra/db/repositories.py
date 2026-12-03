@@ -15,6 +15,7 @@ from uuid import uuid4
 
 from sqlalchemy import String, and_, case, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.sql import ColumnElement
 
 from musicpilot.core.artist import normalize_artist_name, split_artist_credit
 from musicpilot.core.artist_directory import remap_library_path
@@ -81,6 +82,22 @@ class MusicLibraryPageSyncResult:
 
 def _artist_credit_keys(credit: str) -> set[str]:
     return {normalize_artist_name(name) for name in (credit, *split_artist_credit(credit))} - {""}
+
+
+def _artist_search_condition(query: str) -> ColumnElement[bool]:
+    pattern = f"%{query}%"
+    normalized_pattern = f"%{normalize_artist_name(query)}%"
+    alias_artist_ids = select(ArtistAlias.artist_id).where(
+        or_(
+            ArtistAlias.alias.ilike(pattern),
+            ArtistAlias.normalized_alias.ilike(normalized_pattern),
+        )
+    )
+    return or_(
+        Artist.name.ilike(pattern),
+        Artist.normalized_name.ilike(normalized_pattern),
+        Artist.id.in_(alias_artist_ids),
+    )
 
 
 def _elapsed_ms(started_at: float) -> float:
@@ -3297,15 +3314,12 @@ class SqlAlchemyMediaRepository:
             await session.refresh(artist)
             return artist
 
-    async def has_other_artist_with_musicbrainz_id(self, artist_id: int, mbid: str) -> bool:
+    async def list_artists_by_musicbrainz_id(self, mbid: str) -> list[Artist]:
         async with self.database.session() as session:
-            result = await session.execute(
-                select(Artist.id).where(
-                    Artist.id != artist_id,
-                    Artist.external_ids["musicbrainz"].as_string() == mbid,
-                ).limit(1)
+            result = await session.scalars(
+                select(Artist).where(Artist.external_ids["musicbrainz"].as_string() == mbid)
             )
-            return result.scalar_one_or_none() is not None
+            return list(result.all())
 
     async def bind_musicbrainz_artist(
         self,
@@ -3446,14 +3460,72 @@ class SqlAlchemyMediaRepository:
             await session.refresh(artist)
             return artist
 
-    async def delete_artist(self, artist_id: int) -> bool:
+    async def merge_artist_records(
+        self,
+        target_id: int,
+        source_ids: tuple[int, ...],
+        *,
+        musicbrainz_id: str | None = None,
+        canonical_name: str | None = None,
+    ) -> None:
+        if not source_ids or target_id in source_ids:
+            raise ValueError("Select another artist to merge")
+        artist_ids = {target_id, *source_ids}
         async with self.database.session() as session:
-            artist = await session.get(Artist, artist_id)
-            if artist is None:
-                return False
-            await session.delete(artist)
+            result = await session.scalars(
+                select(Artist).where(Artist.id.in_(artist_ids)).order_by(Artist.id).with_for_update()
+            )
+            artists = {artist.id: artist for artist in result}
+            if artists.keys() != artist_ids:
+                raise ValueError("Artist not found")
+            target = artists[target_id]
+            sources = [artist for artist_id, artist in artists.items() if artist_id != target_id]
+            if musicbrainz_id and any(
+                (artist.external_ids or {}).get("musicbrainz") not in (None, "", musicbrainz_id)
+                for artist in artists.values()
+            ):
+                raise ValueError("Artists have conflicting MusicBrainz IDs")
+
+            alias_rows = await session.scalars(
+                select(ArtistAlias)
+                .where(ArtistAlias.artist_id.in_(artist_ids))
+                .order_by((ArtistAlias.artist_id == target_id).desc(), ArtistAlias.id)
+            )
+            aliases: dict[str, ArtistAlias] = {}
+            for alias in alias_rows:
+                if alias.alias in aliases:
+                    await session.delete(alias)
+                else:
+                    alias.artist_id = target_id
+                    aliases[alias.alias] = alias
+            for artist in artists.values():
+                if artist.name not in aliases:
+                    alias = ArtistAlias(
+                        artist_id=target_id, alias=artist.name, source="previous_name",
+                    )
+                    session.add(alias)
+                    aliases[artist.name] = alias
+
+            if canonical_name:
+                target.name = canonical_name
+                target.normalized_name = normalize_artist_name(canonical_name)
+                primary = aliases.get(canonical_name)
+                if primary is None:
+                    session.add(
+                        ArtistAlias(artist_id=target_id, alias=canonical_name, source="primary")
+                    )
+                elif primary.source != "user_primary":
+                    primary.source = "primary"
+
+            external_ids = {}
+            for source in sources:
+                external_ids.update(source.external_ids or {})
+                await session.delete(source)
+            external_ids.update(target.external_ids or {})
+            if musicbrainz_id:
+                external_ids["musicbrainz"] = musicbrainz_id
+            target.external_ids = external_ids
             await session.commit()
-            return True
 
     async def add_alias(self, artist_id: int, alias: str, source: str = "manual") -> None:
         async with self.database.session() as session:
@@ -3510,17 +3582,29 @@ class SqlAlchemyMediaRepository:
                     unique.append(a)
             return unique
 
-    async def reassign_aliases(self, from_artist_id: int, to_artist_id: int) -> int:
+    async def search_artist_options(
+        self, *, query: str | None, exclude_id: int | None, limit: int,
+    ) -> list[tuple[int, str, list[str]]]:
+        statement = select(Artist.id, Artist.name)
+        if query:
+            statement = statement.where(_artist_search_condition(query))
+        if exclude_id is not None:
+            statement = statement.where(Artist.id != exclude_id)
+        page = statement.order_by(func.lower(Artist.name), Artist.id).limit(limit).subquery()
         async with self.database.session() as session:
             result = await session.execute(
-                select(ArtistAlias).where(ArtistAlias.artist_id == from_artist_id)
+                select(page.c.id, page.c.name, ArtistAlias.alias)
+                .outerjoin(ArtistAlias, ArtistAlias.artist_id == page.c.id)
+                .order_by(func.lower(page.c.name), page.c.id, ArtistAlias.id)
             )
-            moved = 0
-            for row in result.scalars().all():
-                row.artist_id = to_artist_id
-                moved += 1
-            await session.commit()
-            return moved
+            options: dict[int, tuple[str, dict[str, None]]] = {}
+            for artist_id, name, alias in result:
+                _, aliases = options.setdefault(artist_id, (name, {}))
+                if alias and alias != name:
+                    aliases[alias] = None
+            return [
+                (artist_id, name, list(aliases)) for artist_id, (name, aliases) in options.items()
+            ]
 
     async def list_all_artists(self) -> list[Artist]:
         async with self.database.session() as session:
@@ -3534,17 +3618,7 @@ class SqlAlchemyMediaRepository:
         limit: int,
         query: str | None = None,
     ) -> tuple[list[tuple[Artist, list[str], int]], int]:
-        conditions = []
-        if query:
-            pattern = f"%{query}%"
-            alias_artist_ids = select(ArtistAlias.artist_id).where(ArtistAlias.alias.ilike(pattern))
-            conditions.append(
-                or_(
-                    Artist.name.ilike(pattern),
-                    Artist.normalized_name.ilike(pattern),
-                    Artist.id.in_(alias_artist_ids),
-                )
-            )
+        conditions = [_artist_search_condition(query)] if query else []
         async with self.database.session() as session:
             name_rows = await session.execute(
                 select(Artist, ArtistAlias.alias, ArtistAlias.normalized_alias)

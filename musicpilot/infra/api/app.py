@@ -94,7 +94,12 @@ from musicpilot.adapters.music_platforms.spotify import (
     refresh_token_expiry,
     token_expiry,
 )
-from musicpilot.core.artist import ArtistService, normalize_artist_name, split_artist_credit
+from musicpilot.core.artist import (
+    ArtistService,
+    artist_identity_candidates,
+    normalize_artist_name,
+    split_artist_credit,
+)
 from musicpilot.core.artist_directory import (
     ArtistDirectoryMove,
     move_artist_directory,
@@ -148,6 +153,7 @@ from musicpilot.infra.api.schemas import (
     ArtistAliasResponse,
     ArtistBuildStatusResponse,
     ArtistListItemResponse,
+    ArtistOptionResponse,
     ArtistPageResponse,
     ArtistResponse,
     BuildArtistLibraryResponse,
@@ -4794,6 +4800,20 @@ def create_app() -> FastAPI:
             last_error=state.artist_build_last_error,
         )
 
+    @app.get("/api/artists/options", response_model=list[ArtistOptionResponse])
+    async def artist_options(
+        q: str | None = Query(default=None),
+        exclude_id: int | None = Query(default=None, ge=1),
+        limit: int = Query(default=30, ge=1, le=100),
+    ) -> list[ArtistOptionResponse]:
+        rows = await state.repository.search_artist_options(
+            query=_optional_string(q), exclude_id=exclude_id, limit=limit,
+        )
+        return [
+            ArtistOptionResponse(id=artist_id, name=name, aliases=aliases)
+            for artist_id, name, aliases in rows
+        ]
+
     @app.post("/api/artists/build-library", response_model=BuildArtistLibraryResponse)
     async def build_artist_library() -> BuildArtistLibraryResponse:
         if state.artist_build_lock.locked():
@@ -4824,10 +4844,14 @@ def create_app() -> FastAPI:
     @app.post("/api/artists/merge", response_model=ArtistResponse, status_code=200)
     async def merge_artists(payload: MergeArtistsRequest) -> ArtistResponse:
         try:
-            artist_info = await state.artist_service.merge_artists(
-                target_id=payload.target_id,
-                source_id=payload.source_id,
-            )
+            async with state.artist_build_lock:
+                artist_info = await state.artist_service.merge_artists(
+                    target_id=payload.target_id,
+                    source_id=payload.source_id,
+                )
+                await _refresh_playlist_matches_after_artist_changes(
+                    state, (artist_info.name, *artist_info.aliases),
+                )
             state.add_log(
                 "artist",
                 f"已合并歌手 {payload.source_id} → {payload.target_id} ({artist_info.name})",
@@ -5321,15 +5345,27 @@ async def _refresh_playlist_library_matches(
     *,
     track_version_control: bool | None = None,
     sync_to_library: bool = True,
+    artist_names: Iterable[str] | None = None,
 ) -> int:
-    if track_version_control is None:
-        track_version_control = await _track_version_control_enabled(state)
-    library_tracks = await state.repository.list_music_library_tracks()
     playlist_tracks = (
         await state.repository.list_playlist_tracks(playlist_id)
         if playlist_id is not None
         else await state.repository.list_all_playlist_tracks()
     )
+    if artist_names is not None:
+        names = {normalize_artist_name(name) for name in artist_names}
+        playlist_tracks = [
+            track for track in playlist_tracks if any(
+                normalize_artist_name(name) in names
+                for credit in split_artist_credit(track.artist)
+                for name in artist_identity_candidates(credit)
+            )
+        ]
+        if not playlist_tracks:
+            return 0
+    if track_version_control is None:
+        track_version_control = await _track_version_control_enabled(state)
+    library_tracks = await state.repository.list_music_library_tracks()
     library_tracks_by_title = _music_library_tracks_by_normalized_title(
         library_tracks,
         track_version_control=track_version_control,
@@ -5360,6 +5396,21 @@ async def _refresh_playlist_library_matches(
         for affected_playlist_id in affected_playlist_ids:
             await _trigger_playlist_library_auto_sync(state, affected_playlist_id)
     return updated
+
+
+async def _refresh_playlist_matches_after_artist_changes(
+    state: AppState, artist_names: Iterable[str],
+) -> None:
+    if not artist_names:
+        return
+    try:
+        async with state.music_library_sync_lock, state.playlist_track_append_lock:
+            updated = await _refresh_playlist_library_matches(
+                state, sync_to_library=False, artist_names=artist_names,
+            )
+        state.add_log("playlist", f"歌手库更新后重新匹配歌单：更新 {updated} 首。", "INFO")
+    except Exception as exc:  # noqa: BLE001
+        state.add_log("playlist", f"歌手库更新后重新匹配歌单失败：{exc}", "WARNING")
 
 
 async def _refresh_playlist_matches_for_library_changes(
@@ -8161,15 +8212,16 @@ async def _auto_build_artist_library(state: AppState) -> None:
     async with state.artist_build_lock:
         _mark_artist_build_started(state)
         try:
-            created = await asyncio.wait_for(
+            result = await asyncio.wait_for(
                 state.artist_service.build_library_from_media_files(),
                 timeout=300,
             )
             await _migrate_artist_directories(state)
-            if created:
+            await _refresh_playlist_matches_after_artist_changes(state, result.affected_names)
+            if result.created:
                 state.add_log(
                     "artist",
-                    f"启动时自动构建歌手库：已创建 {created} 个歌手组。",
+                    f"启动时自动构建歌手库：已创建 {result.created} 个歌手组。",
                     "INFO",
                 )
             _mark_artist_build_finished(state)
@@ -8186,11 +8238,12 @@ async def _run_artist_build(state: AppState) -> None:
     async with state.artist_build_lock:
         _mark_artist_build_started(state)
         try:
-            created = await state.artist_service.build_library_from_media_files()
+            result = await state.artist_service.build_library_from_media_files()
             await _migrate_artist_directories(state)
+            await _refresh_playlist_matches_after_artist_changes(state, result.affected_names)
             message = (
-                f"歌手库构建完成：共 {created} 个歌手组。"
-                if created
+                f"歌手库构建完成：共 {result.created} 个歌手组。"
+                if result.created
                 else "歌手库构建完成：没有新增歌手组。"
             )
             state.add_log(
