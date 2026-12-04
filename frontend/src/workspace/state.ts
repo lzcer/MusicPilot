@@ -277,6 +277,7 @@ export function createWorkspaceState(actions: WorkspaceActions) {
   const selectedMediaIds = ref<number[]>([])
 
   const mediaStatusFilter = ref('')
+  const mediaTypeFilter = ref('')
 
   const mediaRetrying = ref(false)
 
@@ -1359,6 +1360,7 @@ export function createWorkspaceState(actions: WorkspaceActions) {
     mediaTotal,
     selectedMediaIds,
     mediaStatusFilter,
+    mediaTypeFilter,
     mediaRetrying,
     mediaRetryDialog,
     pendingMediaRetryIds,

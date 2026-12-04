@@ -12,6 +12,7 @@ const {
   mediaTotal,
   selectedMediaIds,
   mediaStatusFilter,
+  mediaTypeFilter,
   mediaRetrying,
   mediaManualSubmitting,
   mediaTableHeaders,
@@ -37,6 +38,10 @@ const {
   mediaTableRow,
   mediaDisplayPath
 } = useWorkspace()
+const mediaTypeOptions = ['', 'copy', 'mapped', 'source'].map((value) => ({
+  title: value ? mediaOperationTypeText(value) : '全部',
+  value
+}))
 </script>
 
 <template>
@@ -74,6 +79,17 @@ const {
         item-title="title"
         item-value="value"
         label="状态筛选"
+        hide-details
+        density="compact"
+        class="status-filter-select"
+        clearable
+        @update:model-value="applyMediaFilters"
+      />
+      <v-select
+        v-model="mediaTypeFilter"
+        :items="mediaTypeOptions"
+        label="类型筛选"
+        placeholder="全部"
         hide-details
         density="compact"
         class="status-filter-select"

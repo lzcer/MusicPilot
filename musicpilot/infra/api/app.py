@@ -4590,12 +4590,14 @@ def create_app() -> FastAPI:
         page_size: int = Query(default=20, ge=1, le=100),
         q: str | None = Query(default=None),
         status: str | None = Query(default=None),
+        operation_type: Literal["source", "mapped", "copy"] | None = None,
     ) -> MediaFilePageResponse:
         rows, total = await state.repository.list_media_files_page(
             offset=_page_offset(page, page_size),
             limit=page_size,
             query=_optional_string(q),
             status=_optional_string(status),
+            operation_type=operation_type,
         )
         return MediaFilePageResponse(
             items=[_media_file_response(row) for row in rows],
@@ -5321,7 +5323,7 @@ def _media_file_response(row: MediaFile) -> MediaFileResponse:
         torrent_hash=row.torrent_hash,
         source_path=row.source_path,
         library_path=row.library_path,
-        operation_type=row.operation_type,
+        operation_type=row.operation_type or "mapped",
         operation_reason=row.operation_reason,
         status=row.status,
         operation_time=row.updated_at,

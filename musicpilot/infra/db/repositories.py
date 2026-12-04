@@ -2659,6 +2659,7 @@ class SqlAlchemyMediaRepository:
         limit: int,
         query: str | None = None,
         status: str | None = None,
+        operation_type: str | None = None,
     ) -> tuple[list[MediaFile], int]:
         conditions = []
         if query:
@@ -2676,6 +2677,10 @@ class SqlAlchemyMediaRepository:
             )
         if status:
             conditions.append(MediaFile.status == status)
+        if operation_type:
+            conditions.append(
+                func.coalesce(func.nullif(MediaFile.operation_type, ""), "mapped") == operation_type
+            )
         async with self.database.session() as session:
             total_result = await session.execute(
                 select(func.count()).select_from(MediaFile).where(*conditions)

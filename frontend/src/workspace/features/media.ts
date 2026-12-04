@@ -20,6 +20,7 @@ export function createMediaActions(state: WorkspaceState, actions: WorkspaceActi
     mediaPageSize,
     mediaQuery,
     mediaStatusFilter,
+    mediaTypeFilter,
     mediaFiles,
     mediaLoading,
     mediaLoadFailed,
@@ -67,6 +68,7 @@ export function createMediaActions(state: WorkspaceState, actions: WorkspaceActi
     const query = actions.trimmedInput(mediaQuery.value)
     if (query) params.set('q', query)
     if (mediaStatusFilter.value) params.set('status', mediaStatusFilter.value)
+    if (mediaTypeFilter.value) params.set('operation_type', mediaTypeFilter.value)
     try {
       const response = await api<PageResponse<MediaFile>>(`/api/media?${params.toString()}`)
       if (requestId !== listRequestId) return
