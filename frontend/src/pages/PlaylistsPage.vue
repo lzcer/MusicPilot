@@ -7,6 +7,9 @@ const {
   playlistLoading,
   playlistLibrarySyncLoadingId,
   playlistStartingIds,
+  playlistStoppingIds,
+  isPlaylistDownloading,
+  stopPlaylistDownload,
   loadPlaylists,
   openPlaylistImportDialog,
   viewPlaylist,
@@ -112,7 +115,21 @@ const {
             <td>{{ playlist.submitted_count }}</td>
             <td>{{ playlist.failed_count }}</td>
             <td>
+              <v-btn
+                v-if="isPlaylistDownloading(playlist)"
+                class="playlist-stop"
+                size="small"
+                variant="tonal"
+                :loading="playlistStoppingIds.includes(playlist.id)"
+                :aria-label="`终止下载 ${playlist.name}`"
+                title="停止尚未开始的批量下载"
+                @click="stopPlaylistDownload(playlist)"
+              >
+                <span class="playlist-running-label">下载中</span>
+                <span class="playlist-stop-label">终止下载</span>
+              </v-btn>
               <v-chip
+                v-else
                 :color="playlistStatusColor(playlist.status)"
                 size="small"
                 variant="tonal"
@@ -169,6 +186,7 @@ const {
                   title="下载"
                   :aria-label="`下载 ${playlist.name}`"
                   :loading="playlistStartingIds.includes(playlist.id)"
+                  :disabled="isPlaylistDownloading(playlist)"
                   @click="downloadPlaylist(playlist)"
                 />
                 <v-btn
@@ -223,6 +241,23 @@ const {
 }
 .playlist-table {
   --v-table-row-height: 80px;
+}
+.playlist-stop {
+  min-width: 0;
+  padding-inline: 7px;
+  color: rgb(var(--v-theme-primary));
+}
+.playlist-stop-label,
+.playlist-stop:is(:hover, :focus-visible) .playlist-running-label {
+  display: none;
+}
+.playlist-stop:is(:hover, :focus-visible) .playlist-stop-label {
+  display: inline;
+  color: rgb(var(--v-theme-error));
+}
+@media (hover: none) {
+  .playlist-stop .playlist-running-label { display: none; }
+  .playlist-stop .playlist-stop-label { display: inline; }
 }
 .playlist-table :deep(th) {
   color: var(--mp-text-muted);

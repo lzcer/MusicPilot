@@ -71,6 +71,7 @@ export function createPlaylistsActions(state: WorkspaceState, actions: Workspace
     playlistLibrarySyncForm,
     playlistLibrarySyncDialog,
     playlistStartingIds,
+    playlistStoppingIds,
     playlistTrackDownloadingIds,
     playlistTrackRetryableStatuses,
     playlistPageDownloading,
@@ -614,6 +615,22 @@ export function createPlaylistsActions(state: WorkspaceState, actions: Workspace
     ])
   }
 
+  async function stopPlaylistDownload(playlist: Playlist) {
+    if (playlistStoppingIds.value.includes(playlist.id)) return
+    playlistStoppingIds.value.push(playlist.id)
+    try {
+      const { stopped_count } = await api<{ stopped_count: number }>(
+        `/api/playlists/${playlist.id}/download/stop`, { method: 'POST' }
+      )
+      await refreshPlaylistDownload(playlist)
+      actions.notify(stopped_count ? `已终止 ${stopped_count} 首排队曲目` : '没有尚未开始的批量下载任务')
+    } catch (error) {
+      actions.notify(error instanceof Error ? error.message : '终止下载失败', 'error')
+    } finally {
+      playlistStoppingIds.value = playlistStoppingIds.value.filter((id) => id !== playlist.id)
+    }
+  }
+
   async function resetPlaylistDownload(playlist: Playlist) {
     try {
       await api(`/api/playlists/${playlist.id}/download/reset`, { method: 'POST' })
@@ -626,12 +643,17 @@ export function createPlaylistsActions(state: WorkspaceState, actions: Workspace
     }
   }
 
-  async function downloadPlaylist(playlist: Playlist) {
+  async function downloadPlaylist(playlist: Playlist, trackIds?: number[]) {
     playlistStartingIds.value.push(playlist.id)
     try {
-      await api(`/api/playlists/${playlist.id}/download`, { method: 'POST' })
+      const result = await api<{ status: string; queued_count: number }>(
+        `/api/playlists/${playlist.id}/download`,
+        { method: 'POST', body: trackIds ? JSON.stringify({ track_ids: trackIds }) : undefined }
+      )
       await Promise.all([refreshPlaylistDownload(playlist), actions.loadDownloads()])
-      actions.notify('歌单下载任务已开始')
+      if (result.status === 'running') actions.notify('歌单正在下载')
+      else if (result.queued_count) actions.notify(`已加入下载队列 ${result.queued_count} 首`)
+      else actions.notify('没有可加入下载队列的曲目')
     } catch (error) {
       actions.notify(error instanceof Error ? error.message : '歌单下载失败', 'error')
     } finally {
@@ -705,35 +727,13 @@ export function createPlaylistsActions(state: WorkspaceState, actions: Workspace
       return
     }
     const trackIds = tracks.map((track) => track.id)
-    playlistStartingIds.value.push(playlist.id)
     playlistPageDownloading.value = true
     playlistTrackDownloadingIds.value = Array.from(
       new Set([...playlistTrackDownloadingIds.value, ...trackIds])
     )
     try {
-      const results = await Promise.allSettled(
-        tracks.map((track) => requestPlaylistTrackDownload(playlist, track))
-      )
-      const succeededIds = tracks
-        .filter((_, index) => results[index].status === 'fulfilled')
-        .map((track) => track.id)
-      const failedCount = results.length - succeededIds.length
-      if (succeededIds.length) {
-        markPlaylistTracksQueued(succeededIds)
-      }
-      await Promise.all([refreshPlaylistDownload(playlist), actions.loadDownloads()])
-      if (failedCount) {
-        actions.notify(
-          `本页下载已触发：成功 ${succeededIds.length} 首，失败 ${failedCount} 首`,
-          'warning'
-        )
-      } else {
-        actions.notify(`本页下载任务已开始：${succeededIds.length} 首`)
-      }
-    } catch (error) {
-      actions.notify(error instanceof Error ? error.message : '本页下载失败', 'error')
+      await downloadPlaylist(playlist, trackIds)
     } finally {
-      finishPlaylistStart(playlist.id)
       playlistPageDownloading.value = false
       playlistTrackDownloadingIds.value = playlistTrackDownloadingIds.value.filter(
         (id) => !trackIds.includes(id)
@@ -798,6 +798,7 @@ export function createPlaylistsActions(state: WorkspaceState, actions: Workspace
     syncPlaylistToLibrary,
     downloadPlaylist,
     isPlaylistDownloading,
+    stopPlaylistDownload,
     resetPlaylistDownload,
     isPlaylistTrackDownloading,
     canStartPlaylistTrackDownload,

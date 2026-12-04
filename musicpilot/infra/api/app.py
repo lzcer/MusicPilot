@@ -250,6 +250,7 @@ from musicpilot.infra.api.schemas import (
     PlaylistLibrarySyncResponse,
     PlaylistLibraryTrackAddRequest,
     PlaylistNetworkTrackAddRequest,
+    PlaylistPageDownloadRequest,
     PlaylistResponse,
     PlaylistTrackAddResponse,
     PlaylistTrackDownloadResponse,
@@ -4216,16 +4217,31 @@ def create_app() -> FastAPI:
             yield
 
     @app.post("/api/playlists/{playlist_id}/download", response_model=PlaylistDownloadResponse)
-    async def download_playlist(playlist_id: int) -> PlaylistDownloadResponse:
+    async def download_playlist(
+        playlist_id: int, payload: PlaylistPageDownloadRequest | None = None
+    ) -> PlaylistDownloadResponse:
         async with playlist_download_operation(playlist_id):
-            if await state.repository.playlist_download_active(playlist_id):
-                return PlaylistDownloadResponse(status="running", playlist_id=playlist_id)
-            await state.repository.update_playlist(
-                playlist_id, status="downloading", last_download_started_at=datetime.now(UTC),
-                last_error=None,
+            if payload is None:
+                if await state.repository.playlist_download_active(playlist_id):
+                    return PlaylistDownloadResponse(status="running", playlist_id=playlist_id)
+                await _refresh_playlist_library_matches(state, playlist_id)
+            tracks = await state.repository.list_playlist_tracks(
+                playlist_id, track_ids=payload.track_ids if payload else None
             )
-            await _download_playlist_tracks(state, playlist_id)
-            return PlaylistDownloadResponse(status="started", playlist_id=playlist_id)
+            queued = await _queue_playlist_tracks(state, playlist_id, tracks, batch=True)
+            return PlaylistDownloadResponse(
+                status="started" if queued else "idle", playlist_id=playlist_id, queued_count=queued
+            )
+
+    @app.post("/api/playlists/{playlist_id}/download/stop")
+    async def stop_playlist_download(playlist_id: int) -> dict[str, int]:
+        async with playlist_download_operation(playlist_id):
+            stopped = await state.repository.stop_playlist_batch(playlist_id)
+            await _update_playlist_download_completion(state, playlist_id)
+            state.add_log(
+                "playlist", f"Stopped waiting playlist downloads: {playlist_id}, count={stopped}"
+            )
+            return {"stopped_count": stopped}
 
     @app.post("/api/playlists/{playlist_id}/download/reset", status_code=204)
     async def reset_playlist_download(playlist_id: int) -> Response:
@@ -4251,13 +4267,8 @@ def create_app() -> FastAPI:
                 raise HTTPException(status_code=404, detail="Playlist track not found.")
             status = "running"
             if track.download_status not in PLAYLIST_TRACK_ACTIVE_STATUSES:
-                if not _playlist_track_can_start_download(track):
+                if not await _queue_playlist_tracks(state, playlist_id, [track], batch=False):
                     raise HTTPException(status_code=409, detail="该单曲当前状态不允许下载或重试。")
-                await state.repository.update_playlist(
-                    playlist_id, status="downloading", last_download_started_at=datetime.now(UTC),
-                    last_error=None,
-                )
-                await _enqueue_playlist_track_download(state, playlist_id, track_id)
                 status = "started"
             return PlaylistTrackDownloadResponse(
                 status=status, playlist_id=playlist_id, track_id=track_id
@@ -5897,112 +5908,21 @@ def _search_result_log_text(result: SearchResult) -> str:
     )
 
 
-async def _download_playlist_tracks(state: AppState, playlist_id: int) -> None:
-    try:
-        playlist = await state.repository.get_playlist(playlist_id)
-        playlist_name = playlist.name if playlist is not None else str(playlist_id)
+async def _queue_playlist_tracks(
+    state: AppState, playlist_id: int, tracks: list[PlaylistTrack], *, batch: bool
+) -> int:
+    resource_keys = {
+        track.id: await _playlist_track_download_resource_keys(state, track)
+        for track in tracks
+        if _playlist_track_can_start_download(track)
+    }
+    queued = await state.repository.queue_playlist_tracks(playlist_id, resource_keys, batch=batch)
+    if queued:
+        await state.task_manager.wake()
         state.add_log(
-            "playlist",
-            f"Playlist download started: playlist_id={playlist_id}, name={playlist_name}",
+            "playlist", f"Playlist tracks queued: playlist_id={playlist_id}, count={queued}"
         )
-        await _refresh_playlist_library_matches(state, playlist_id)
-        tracks = await state.repository.list_playlist_tracks(playlist_id)
-        state.add_log(
-            "playlist",
-            f"Playlist tracks checked: playlist_id={playlist_id}, total={len(tracks)}",
-        )
-        track_ids_to_enqueue: list[int] = []
-        for track in tracks:
-            if track.exists_in_library:
-                await state.repository.update_playlist_track(
-                    track.id,
-                    download_status="existing",
-                    last_error=None,
-                )
-                state.add_log(
-                    "playlist",
-                    "Playlist track skipped, already in library: "
-                    f"{_playlist_track_log_text(track)}",
-                )
-            elif _playlist_track_can_start_download(track):
-                track_ids_to_enqueue.append(track.id)
-
-        state.add_log(
-            "playlist",
-            f"Playlist tracks enqueueing: playlist_id={playlist_id}, "
-            f"count={len(track_ids_to_enqueue)}",
-        )
-        jobs = [
-            _enqueue_playlist_track_download(state, playlist_id, track_id)
-            for track_id in track_ids_to_enqueue
-        ]
-        if jobs:
-            await asyncio.gather(*jobs)
-        state.add_log(
-            "playlist",
-            f"Playlist tracks enqueued: playlist_id={playlist_id}, name={playlist_name}",
-        )
-        await _update_playlist_download_completion(state, playlist_id)
-    except Exception as exc:  # noqa: BLE001
-        await state.repository.update_playlist(playlist_id, status="failed", last_error=str(exc))
-        state.add_log("playlist", f"Playlist download failed: {playlist_id}, {exc}", "ERROR")
-
-
-async def _enqueue_playlist_track_download(
-    state: AppState,
-    playlist_id: int,
-    track_id: int,
-) -> str:
-    track = await state.repository.get_playlist_track(track_id)
-    if track is None:
-        return "failed"
-    state.add_log("playlist", f"Playlist track preparing queue: {_playlist_track_log_text(track)}")
-    if track.download_status == "waiting" and track.last_download_attempt_at is not None:
-        attempt_at = track.last_download_attempt_at
-    else:
-        attempt_at = datetime.now(UTC)
-    if not track.exists_in_library and track.download_status not in {
-        "submitted",
-        "downloading",
-        "completed",
-        "refreshing_library",
-        "library_refreshed",
-    }:
-        await state.repository.update_playlist_track(
-            track.id,
-            download_status="queue",
-            torrent_record_id=None,
-            last_checked_at=datetime.now(UTC),
-            last_download_attempt_at=attempt_at,
-            last_error=None,
-        )
-    resource_keys = await _playlist_track_download_resource_keys(state, track)
-    state.add_log(
-        "playlist",
-        "Playlist track queued: "
-        f"resource_keys={','.join(resource_keys)}, playlist_id={playlist_id}, "
-        f"track={_playlist_track_log_text(track)}",
-    )
-    task_id = await state.task_manager.enqueue(
-        TaskCreate(
-            task_type="PLAYLIST_TRACK_DOWNLOAD",
-            payload={
-                "playlist_id": playlist_id,
-                "track_id": track_id,
-                "title": track.title,
-                "artist": track.artist,
-            },
-            resource_keys=list(resource_keys),
-            idempotency_key=(
-                f"playlist-track:{track_id}:download:{attempt_at.isoformat(timespec='seconds')}"
-            ),
-        )
-    )
-    state.add_log(
-        "playlist",
-        f"Playlist track system task enqueued: track={track_id}, task={task_id}",
-    )
-    return "queue"
+    return queued
 
 
 async def _playlist_track_artist_queue_keys(

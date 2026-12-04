@@ -7,7 +7,7 @@ import re
 import time
 import unicodedata
 from collections import Counter, defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -77,6 +77,12 @@ PLAYLIST_TRACK_ACTIVE_STATUSES = {
     "queue", "searching", "submitted", "downloading", "completed", "refreshing_library",
 }
 PLAYLIST_TRACK_RETRYABLE_STATUSES = {"failed", "not_found", "deleted", "source_directory_not_found"}
+
+
+def _playlist_track_id_batches(track_ids: Iterable[int]) -> Iterator[list[int]]:
+    ids = list(track_ids)
+    for offset in range(0, len(ids), 500):
+        yield ids[offset:offset + 500]
 
 
 def _active_torrent_record() -> ColumnElement[bool]:
@@ -2141,6 +2147,101 @@ class SqlAlchemyMediaRepository:
             await session.refresh(row)
             return row
 
+    async def queue_playlist_tracks(
+        self, playlist_id: int, resource_keys: dict[int, tuple[str, ...]], *, batch: bool
+    ) -> int:
+        if not resource_keys:
+            return 0
+        now = datetime.now(UTC)
+        async with self.database.session() as session:
+            await session.execute(
+                update(Playlist)
+                .where(Playlist.id == playlist_id)
+                .values(status="downloading", last_download_started_at=now, last_error=None)
+            )
+            rows = []
+            for track_ids in _playlist_track_id_batches(resource_keys):
+                claimed = await session.execute(
+                    update(PlaylistTrack)
+                    .where(
+                        PlaylistTrack.playlist_id == playlist_id,
+                        PlaylistTrack.id.in_(track_ids),
+                        PlaylistTrack.exists_in_library.is_(False),
+                        PlaylistTrack.download_status.in_(
+                            {"pending"} | PLAYLIST_TRACK_RETRYABLE_STATUSES
+                        ),
+                    )
+                    .values(
+                        download_status="queue",
+                        torrent_record_id=None,
+                        last_checked_at=now,
+                        last_download_attempt_at=now,
+                        last_error=None,
+                    )
+                    .returning(PlaylistTrack.id, PlaylistTrack.title, PlaylistTrack.artist)
+                )
+                rows.extend(claimed.all())
+            if not rows:
+                return 0
+            for track_id, title, artist in rows:
+                session.add(
+                    SystemTask(
+                        task_type="PLAYLIST_TRACK_DOWNLOAD",
+                        chain_id=uuid4().hex,
+                        resource_keys=list(resource_keys[track_id]),
+                        payload={
+                            "playlist_id": playlist_id,
+                            "track_id": track_id,
+                            "title": title,
+                            "artist": artist,
+                            "batch": batch,
+                        },
+                        available_at=now,
+                    )
+                )
+            await session.commit()
+            return len(rows)
+
+    async def stop_playlist_batch(self, playlist_id: int) -> int:
+        now = datetime.now(UTC)
+        async with self.database.session() as session:
+            stopped = await session.execute(
+                update(SystemTask)
+                .where(
+                    _playlist_jobs(playlist_id),
+                    SystemTask.payload["batch"].as_boolean().is_(True),
+                    SystemTask.status == "WAIT",
+                    SystemTask.attempts == 0,
+                )
+                .values(
+                    status="INTERRUPTED",
+                    finished_at=now,
+                    heartbeat_at=now,
+                    error_message="已终止歌单批量下载。",
+                )
+                .returning(SystemTask.payload)
+            )
+            track_ids = [payload["track_id"] for payload in stopped.scalars()]
+            for batch_ids in _playlist_track_id_batches(track_ids):
+                await session.execute(
+                    update(PlaylistTrack)
+                    .where(
+                        PlaylistTrack.playlist_id == playlist_id,
+                        PlaylistTrack.id.in_(batch_ids),
+                        PlaylistTrack.download_status == "queue",
+                    )
+                    .values(
+                        download_status=case(
+                            (PlaylistTrack.exists_in_library, "existing"), else_="pending"
+                        ),
+                        torrent_record_id=None,
+                        last_download_attempt_at=None,
+                        last_error=None,
+                    )
+                )
+            await session.commit()
+            return len(track_ids)
+
     async def playlist_download_active(self, playlist_id: int) -> bool:
         async with self.database.session() as session:
             return bool(
@@ -2240,12 +2341,15 @@ class SqlAlchemyMediaRepository:
             await session.refresh(row)
             return row
 
-    async def list_playlist_tracks(self, playlist_id: int) -> list[PlaylistTrack]:
+    async def list_playlist_tracks(
+        self, playlist_id: int, *, track_ids: Iterable[int] | None = None
+    ) -> list[PlaylistTrack]:
+        query = select(PlaylistTrack).where(PlaylistTrack.playlist_id == playlist_id)
+        if track_ids is not None:
+            query = query.where(PlaylistTrack.id.in_(track_ids))
         async with self.database.session() as session:
             result = await session.execute(
-                select(PlaylistTrack)
-                .where(PlaylistTrack.playlist_id == playlist_id)
-                .order_by(PlaylistTrack.position, PlaylistTrack.id)
+                query.order_by(PlaylistTrack.position, PlaylistTrack.id)
             )
             return list(result.scalars().all())
 

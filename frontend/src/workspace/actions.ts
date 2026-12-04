@@ -217,6 +217,7 @@ export interface WorkspaceActions {
   syncPlaylistToLibrary(): Promise<void>
   downloadPlaylist(playlist: Playlist): Promise<void>
   isPlaylistDownloading(playlist: Playlist): boolean
+  stopPlaylistDownload(playlist: Playlist): Promise<void>
   resetPlaylistDownload(playlist: Playlist): Promise<void>
   isPlaylistTrackDownloading(trackId: number): boolean
   canStartPlaylistTrackDownload(track: PlaylistTrack): boolean

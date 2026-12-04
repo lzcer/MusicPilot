@@ -784,6 +784,11 @@ class PlaylistImportResponse(BaseModel):
 class PlaylistDownloadResponse(BaseModel):
     status: str
     playlist_id: int
+    queued_count: int = 0
+
+
+class PlaylistPageDownloadRequest(BaseModel):
+    track_ids: list[int] = Field(min_length=1, max_length=100)
 
 
 class PlaylistTrackDownloadResponse(BaseModel):
