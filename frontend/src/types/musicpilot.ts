@@ -127,6 +127,8 @@ export type DownloadTask = {
   save_path?: string | null
   source?: string
   last_error?: string | null
+  can_retry_processing?: boolean
+  ai_torrent_pending?: boolean
   auto_organize_mode?: 'downloader' | 'directory' | null
 }
 

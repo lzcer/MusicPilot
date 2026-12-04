@@ -155,13 +155,40 @@ def chat_model(model: str, base_url: str, api_key: SecretStr) -> ChatOpenAI:
     )
 
 
-async def invoke(agent: Any, payload: dict[str, Any], *, recursion_limit: int = 6) -> Any:
+def _service_error_category(exc: APIStatusError) -> str:
+    body = exc.body
+    if isinstance(body, dict) and isinstance(body.get("error"), dict):
+        body = body["error"]
+    message = str(body.get("message") or "").lower() if isinstance(body, dict) else ""
+    if any(phrase in message for phrase in (
+        "context length", "context window", "too many tokens", "input is too long",
+        "prompt is too long", "maximum number of tokens", "上下文长度",
+    )):
+        return "输入超过模型上下文长度限制"
+    for category in (exc.code, exc.type):
+        if category in (
+            "context_length_exceeded", "max_tokens_exceeded", "model_not_found", "invalid_api_key",
+            "invalid_request_error", "insufficient_quota", "unsupported_parameter",
+            "invalid_parameter", "server_error", "permission_denied", "content_policy_violation",
+        ):
+            return str(category)
+    return type(exc).__name__
+
+
+async def invoke(
+    agent: Any, payload: dict[str, Any], *, recursion_limit: int = 6,
+    report_service_error: bool = False,
+) -> Any:
     try:
         state = await agent.ainvoke(
             {"messages": [{"role": "user", "content": json.dumps(payload, ensure_ascii=False)}]},
             config={"recursion_limit": recursion_limit},
         )
     except APIStatusError as exc:
+        if report_service_error:
+            raise ValueError(
+                f"AI 模型请求失败（HTTP {exc.status_code}，{_service_error_category(exc)}）"
+            ) from None
         raise ValueError(f"AI 模型请求失败（HTTP {exc.status_code}），请检查模型配置") from None
     except APIConnectionError:
         raise ValueError("无法连接 AI 模型服务，请检查地址和网络") from None

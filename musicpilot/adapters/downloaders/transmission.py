@@ -201,11 +201,13 @@ def _status_from_torrent(item: dict[str, Any]) -> DownloadStatus:
 
 def _file_from_items(file: dict[str, Any], stats: object) -> TorrentFile:
     size = _optional_int(file.get("length"))
-    completed = _optional_int(stats.get("bytesCompleted")) if isinstance(stats, dict) else 0
+    file_stats = stats if isinstance(stats, dict) else {}
+    completed = _optional_int(file_stats.get("bytesCompleted", file.get("bytesCompleted")))
     return TorrentFile(
         path=Path(str(file.get("name", ""))),
         size=size,
         progress=completed / size if size else 0.0,
+        wanted=bool(file_stats.get("wanted", True)),
     )
 
 

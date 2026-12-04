@@ -14,8 +14,9 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import String, and_, case, delete, func, or_, select, update
+from sqlalchemy import String, and_, case, delete, func, or_, select, true, update
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql import ColumnElement
 
 from musicpilot.core.artist import normalize_artist_name, split_artist_credit
@@ -86,14 +87,41 @@ def _playlist_track_id_batches(track_ids: Iterable[int]) -> Iterator[list[int]]:
         yield ids[offset:offset + 500]
 
 
-def _active_torrent_record() -> ColumnElement[bool]:
+def _torrent_ai_processing() -> ColumnElement[bool]:
+    return or_(
+        TorrentRecord.payload["ai_torrent_pending"].as_boolean().is_(True),
+        TorrentRecord.payload["ai_torrent_files"].as_string().is_not(None),
+    )
+
+
+def _completed_download_needs_processing() -> ColumnElement[bool]:
     completed_mode = TorrentRecord.payload["auto_organize_mode"].as_string()
+    return or_(completed_mode.is_(None), completed_mode != "directory", _torrent_ai_processing())
+
+
+def _active_torrent_record() -> ColumnElement[bool]:
     return or_(
         TorrentRecord.status.in_(("queued", "submitted", "downloading", "refreshing_library")),
         and_(
             TorrentRecord.status == "completed",
-            or_(completed_mode.is_(None), completed_mode != "directory"),
+            _completed_download_needs_processing(),
         ),
+    )
+
+
+def _retryable_torrent_record() -> ColumnElement[bool]:
+    active_processing = select(SystemTask.id).where(
+        SystemTask.task_type.in_((
+            "DOWNLOAD_TORRENT_SCRAPE", "DOWNLOAD_TORRENT_ORGANIZE", "DOWNLOAD_FINALIZE_LIBRARY",
+        )),
+        SystemTask.payload["torrent_record_id"].as_integer() == TorrentRecord.id,
+        SystemTask.status.in_(("WAIT", "RUNNING")),
+    ).exists()
+    return and_(
+        TorrentRecord.status == "failed",
+        TorrentRecord.payload["ai_torrent_review_failed"].as_boolean().is_(True),
+        TorrentRecord.payload["ai_torrent_files"].as_string().is_not(None),
+        ~active_processing,
     )
 
 
@@ -388,17 +416,31 @@ class SqlAlchemyMediaRepository:
         metadata: TrackMetadata,
         status: str,
         error_message: str | None = None,
+        reviewed_item_id: int | None = None,
     ) -> None:
         operation_started_at = time.perf_counter()
         result_path = str(library_path) if library_path is not None else None
         async with self.database.session() as session:
             media_file = None
+            failed_file = None
+            if reviewed_item_id is not None:
+                failed_file = await session.scalar(select(MediaFile).where(
+                    MediaFile.torrent_hash == torrent_hash,
+                    MediaFile.source_path == str(source_path),
+                    MediaFile.status == "failed",
+                ))
+                if status == "failed":
+                    result_path = None
             if result_path is not None:
                 result = await session.execute(
                     select(MediaFile).where(MediaFile.library_path == result_path)
                 )
                 media_file = result.scalars().first()
             if media_file is None:
+                media_file = failed_file
+            elif failed_file is not None and failed_file.id != media_file.id:
+                await session.delete(failed_file)
+            if media_file is None and reviewed_item_id is None:
                 result = await session.execute(
                     select(MediaFile).where(MediaFile.source_path == str(source_path))
                 )
@@ -424,6 +466,20 @@ class SqlAlchemyMediaRepository:
             media_file.status = status
             media_file.error_message = error_message
             media_file.metadata_payload = asdict(metadata)
+            if reviewed_item_id is not None and status in {"success", "skipped"}:
+                item = await session.scalar(
+                    select(TorrentRecordItem)
+                    .join(TorrentRecord, TorrentRecord.id == TorrentRecordItem.torrent_record_id)
+                    .where(TorrentRecordItem.id == reviewed_item_id,
+                           TorrentRecord.torrent_hash == torrent_hash)
+                )
+                if item is not None:
+                    item.status = "organized" if status == "success" else "organize_skipped"
+                    item.metadata_title = metadata.title
+                    item.metadata_artist = metadata.artist
+                    item.metadata_album = metadata.album
+                    item.metadata_payload = media_file.metadata_payload
+                    item.last_error = error_message
             commit_started_at = time.perf_counter()
             await session.commit()
             _log_slow_db_operation(
@@ -447,13 +503,29 @@ class SqlAlchemyMediaRepository:
         torrent_hash: str,
         save_path: Path | None,
         auto_organize: str = "downloader",
+        ai_torrent: bool = False,
     ) -> TorrentRecord:
         async with self.database.session() as session:
             result = await session.execute(
-                select(TorrentRecord).where(TorrentRecord.torrent_hash == torrent_hash)
+                update(TorrentRecord)
+                .where(
+                    TorrentRecord.torrent_hash == torrent_hash,
+                    TorrentRecord.completed_at.is_(None),
+                    TorrentRecord.status.not_in((
+                        "completed", "refreshing_library", "library_refreshed",
+                        "library_refresh_skipped",
+                    )),
+                )
+                .values(progress=1.0)
+                .returning(TorrentRecord)
             )
             record = result.scalar_one_or_none()
             if record is None:
+                existing: TorrentRecord | None = await session.scalar(
+                    select(TorrentRecord).where(TorrentRecord.torrent_hash == torrent_hash)
+                )
+                if existing is not None:
+                    return existing
                 record = TorrentRecord(
                     torrent_hash=torrent_hash,
                     name=torrent_hash,
@@ -462,12 +534,24 @@ class SqlAlchemyMediaRepository:
                 session.add(record)
             record.status = "completed"
             record.progress = 1.0
-            record.save_path = str(save_path) if save_path is not None else None
+            if save_path is not None:
+                record.save_path = str(save_path)
             record.completed_at = datetime.now(UTC)
             payload = dict(record.payload or {})
             payload["auto_organize_mode"] = auto_organize
+            if auto_organize == "directory":
+                payload["ai_torrent_pending"] = ai_torrent
             record.payload = payload
-            await session.commit()
+            try:
+                await session.commit()
+            except IntegrityError:
+                await session.rollback()
+                existing = await session.scalar(
+                    select(TorrentRecord).where(TorrentRecord.torrent_hash == torrent_hash)
+                )
+                if existing is None or existing.completed_at is None:
+                    raise
+                return existing
             await session.refresh(record)
             return record
 
@@ -985,6 +1069,27 @@ class SqlAlchemyMediaRepository:
                 resource_keys.append(task.inheritable_key)
             claimed_keys: list[str] = []
             try:
+                claim_result = await session.execute(
+                    update(SystemTask)
+                    .where(
+                        SystemTask.id == task.id,
+                        SystemTask.status == "WAIT",
+                        SystemTask.attempts == current_attempt,
+                        SystemTask.available_at <= now,
+                    )
+                    .execution_options(synchronize_session=False)
+                    .values(
+                        status="RUNNING",
+                        attempts=expected_attempt,
+                        started_at=now,
+                        heartbeat_at=now,
+                        lease_until=lease_until,
+                        error_message=None,
+                    )
+                )
+                if claim_result.rowcount != 1:
+                    await session.rollback()
+                    return None
                 for resource_key in resource_keys:
                     if resource_key == task.inheritable_key:
                         lease = await _get_active_resource_lease(session, resource_key, now)
@@ -1022,27 +1127,6 @@ class SqlAlchemyMediaRepository:
                         await session.rollback()
                         return None
                     claimed_keys.append(claimed_key)
-                claim_result = await session.execute(
-                    update(SystemTask)
-                    .where(
-                        SystemTask.id == task.id,
-                        SystemTask.status == "WAIT",
-                        SystemTask.attempts == current_attempt,
-                        SystemTask.available_at <= now,
-                    )
-                    .execution_options(synchronize_session=False)
-                    .values(
-                        status="RUNNING",
-                        attempts=expected_attempt,
-                        started_at=now,
-                        heartbeat_at=now,
-                        lease_until=lease_until,
-                        error_message=None,
-                    )
-                )
-                if claim_result.rowcount != 1:
-                    await session.rollback()
-                    return None
                 await session.commit()
             except IntegrityError:
                 await session.rollback()
@@ -1696,23 +1780,49 @@ class SqlAlchemyMediaRepository:
         async with self.database.session() as session:
             return await session.get(TorrentRecord, task_id)
 
+    async def fail_torrent_processing(
+        self, task_id: int, created_at: datetime, retry: int,
+        status: str, error_message: str | None,
+        *, ai_review_failed: bool = False,
+    ) -> TorrentRecord | None:
+        async with self.database.session() as session:
+            record = await session.scalar(
+                update(TorrentRecord)
+                .where(
+                    TorrentRecord.id == task_id, TorrentRecord.created_at == created_at,
+                    TorrentRecord.status == "refreshing_library",
+                    func.coalesce(TorrentRecord.payload["ai_torrent_retry"].as_integer(), 0)
+                    == retry,
+                )
+                .values(status=status, last_error=error_message)
+                .returning(TorrentRecord)
+            )
+            if record is not None and ai_review_failed:
+                record.payload = {**record.payload, "ai_torrent_review_failed": True}
+            await session.commit()
+            return record
+
     async def list_unfinished_download_tasks(self) -> list[TorrentRecord]:
-        active_statuses = ["queued", "submitted", "downloading", "refreshing_library"]
-        completed_mode = TorrentRecord.payload["auto_organize_mode"].as_string()
-        condition = or_(
-            TorrentRecord.status.in_(active_statuses),
-            and_(
-                TorrentRecord.status == "completed",
-                or_(completed_mode.is_(None), completed_mode != "directory"),
-            ),
-        )
         async with self.database.session() as session:
             result = await session.execute(
                 select(TorrentRecord)
-                .where(condition)
+                .where(_active_torrent_record())
                 .order_by(TorrentRecord.id)
             )
             return list(result.scalars().all())
+
+    async def update_download_task_if_status(
+        self, task_id: int, statuses: tuple[str, ...], **changes: Any,
+    ) -> TorrentRecord | None:
+        async with self.database.session() as session:
+            result = await session.execute(
+                update(TorrentRecord)
+                .where(TorrentRecord.id == task_id, TorrentRecord.status.in_(statuses))
+                .values(**changes).returning(TorrentRecord)
+            )
+            row = result.scalar_one_or_none()
+            await session.commit()
+            return row
 
     async def update_download_task(self, task_id: int, **changes: Any) -> TorrentRecord | None:
         operation_started_at = time.perf_counter()
@@ -1798,18 +1908,323 @@ class SqlAlchemyMediaRepository:
         async with self.database.session() as session:
             return await session.get(TorrentRecordItem, item_id)
 
+    async def reviewed_download_sources(
+        self, torrent_hashes: set[str]
+    ) -> dict[tuple[str, Path], TorrentRecordItem]:
+        if not torrent_hashes:
+            return {}
+        async with self.database.session() as session:
+            rows = await session.execute(
+                select(TorrentRecord, TorrentRecordItem)
+                .join(TorrentRecordItem, TorrentRecordItem.torrent_record_id == TorrentRecord.id)
+                .where(TorrentRecord.torrent_hash.in_(torrent_hashes))
+            )
+            return {
+                (record.torrent_hash, Path(path)): item for record, item in rows
+                if record.torrent_hash and (
+                    (item.raw_payload or {}).get("ai_review")
+                    or item.status in {"ai_review_failed", "organize_failed"}
+                )
+                and (path := (record.payload or {}).get("ai_torrent_files", {}).get(str(item.id)))
+            }
+
+    async def retryable_torrent_ids(self) -> set[int]:
+        async with self.database.session() as session:
+            ids = await session.scalars(
+                select(TorrentRecord.id).where(_retryable_torrent_record())
+            )
+            return set(ids)
+
+    async def migrate_torrent_failure_history(self) -> None:
+        async with self.database.session() as session:
+            key = "torrent_file_failure_history_v1"
+            if await session.get(SystemSetting, key) is not None:
+                return
+            session.add(SystemSetting(key=key, value={"version": 1}))
+            try:
+                await session.flush()
+            except IntegrityError:
+                await session.rollback()
+                return
+            failed_items = select(TorrentRecordItem.id).where(
+                TorrentRecordItem.torrent_record_id == TorrentRecord.id,
+                TorrentRecordItem.status.in_(("ai_review_failed", "organize_failed")),
+            ).exists()
+            records = (await session.scalars(select(TorrentRecord).where(
+                TorrentRecord.payload["ai_torrent_files"].as_string().is_not(None),
+                or_(TorrentRecord.status == "failed", and_(
+                    TorrentRecord.status.in_(("library_refreshed", "library_refresh_skipped")),
+                    failed_items,
+                )),
+            ))).all()
+            for record in records:
+                files = record.payload["ai_torrent_files"]
+                items = [row for row in await session.scalars(select(TorrentRecordItem).where(
+                    TorrentRecordItem.torrent_record_id == record.id,
+                )) if str(row.id) in files]
+                failures = [row for row in items if row.status in {
+                    "ai_review_failed", "organize_failed"
+                }]
+                await self._save_torrent_failure_history(session, record, failures, "organize")
+                if record.status != "failed" or not record.last_error:
+                    continue
+                if items and len(failures) == len(items) and record.last_error.startswith("全部 "):
+                    record.status = "library_refreshed"
+                    record.library_refreshed_at = record.updated_at
+                    record.last_error = None
+                elif not failures and record.last_error.startswith((
+                    "AI 模型请求失败", "无法连接 AI 模型服务", "AI 服务余额不足",
+                    "AI 服务频率受限", "AI 未返回结构化结果", "AI 刮削服务尚未配置",
+                    "请在设置的 AI 标签页配置模型名称",
+                )):
+                    failed_call = await session.scalar(select(SystemTask.id).where(
+                        SystemTask.task_type == "DOWNLOAD_TORRENT_SCRAPE",
+                        SystemTask.payload["torrent_record_id"].as_integer() == record.id,
+                        SystemTask.created_at >= record.created_at, SystemTask.status == "FAILED",
+                        SystemTask.error_message == record.last_error,
+                    ).limit(1))
+                    if failed_call is not None:
+                        record.payload = {**record.payload, "ai_torrent_review_failed": True}
+            await session.commit()
+
+    async def retry_torrent_processing(
+        self, task_id: int, *, ai_enabled: bool,
+    ) -> TorrentRecord | None:
+        async with self.database.session() as session:
+            record = (await session.execute(
+                update(TorrentRecord)
+                .where(TorrentRecord.id == task_id, _retryable_torrent_record())
+                .values(status=TorrentRecord.status)
+                .returning(TorrentRecord)
+            )).scalar_one_or_none()
+            if record is None:
+                return None
+            if not ai_enabled:
+                raise ValueError("请先启用 AI 刮削，再重试种子 AI 刮削。")
+            record.status = "refreshing_library"
+            record.library_refreshed_at = None
+            record.last_error = None
+            record.payload = {
+                **record.payload,
+                "ai_torrent_retry": int(record.payload.get("ai_torrent_retry", 0)) + 1,
+                "ai_torrent_review_failed": False,
+                "ai_torrent_retry_stage": "scrape",
+            }
+            await session.commit()
+            return record
+
+    async def freeze_torrent_audio_files(
+        self, task_id: int, files: list[dict[str, Any]],
+    ) -> TorrentRecord | None:
+        async with self.database.session() as session:
+            result = await session.execute(
+                update(TorrentRecord)
+                .where(
+                    TorrentRecord.id == task_id,
+                    TorrentRecord.status.in_(("completed", "refreshing_library")),
+                    TorrentRecord.payload["ai_torrent_files"].as_string().is_(None),
+                )
+                .values(status="refreshing_library")
+                .returning(TorrentRecord)
+            )
+            record = result.scalar_one_or_none()
+            if record is None:
+                return await session.get(TorrentRecord, task_id)
+            existing = list((await session.scalars(
+                select(TorrentRecordItem).where(TorrentRecordItem.torrent_record_id == task_id)
+            )).all())
+            by_id = {item.id: item for item in existing}
+            by_path = {item.file_path: item for item in existing}
+            rows: list[tuple[TorrentRecordItem, str]] = []
+            for file in files:
+                item_id = file.get("item_id")
+                row = by_id.get(item_id) if isinstance(item_id, int) else None
+                if row is None:
+                    row = by_path.get(file["file_path"])
+                if row is None:
+                    row = TorrentRecordItem(
+                        torrent_record_id=task_id,
+                        file_path=file["file_path"],
+                        file_name=file["file_name"],
+                        parsed_title=file["parsed_title"],
+                        artist=_optional_string((record.media_metadata or {}).get("artist")),
+                        raw_payload={"size": file["size"]},
+                    )
+                    session.add(row)
+                rows.append((row, file["source_file"]))
+            await session.flush()
+            record.payload = {
+                **(record.payload or {}),
+                "ai_torrent_files": {str(row.id): path for row, path in rows},
+                "organize_item_ids": [row.id for row, _ in rows],
+            }
+            await session.commit()
+            return record
+
+    async def record_torrent_file_capture(self, task_id: int, item_id: int, path: Path) -> None:
+        async with self.database.session() as session:
+            claimed = await session.scalar(
+                update(TorrentRecord)
+                .where(
+                    TorrentRecord.id == task_id,
+                    TorrentRecord.payload["ai_torrent_files"].as_string().is_(None),
+                )
+                .values(id=TorrentRecord.id)
+                .returning(TorrentRecord.id)
+            )
+            if claimed is None:
+                return
+            item = await session.get(TorrentRecordItem, item_id)
+            if item is None or item.torrent_record_id != task_id:
+                return
+            item.raw_payload = {**(item.raw_payload or {}), "captured_source_file": str(path)}
+            await session.commit()
+
+    async def save_torrent_reviews(
+        self, record: TorrentRecord, results: dict[int, dict[str, Any] | str], *,
+        operation_type: str, media_retry: bool = False,
+    ) -> bool:
+        async with self.database.session() as session:
+            current = await session.scalar(
+                update(TorrentRecord)
+                .where(
+                    TorrentRecord.id == record.id, TorrentRecord.created_at == record.created_at,
+                    true() if media_retry else TorrentRecord.status == "refreshing_library",
+                    func.coalesce(TorrentRecord.payload["ai_torrent_retry"].as_integer(), 0)
+                    == int(record.payload.get("ai_torrent_retry", 0)),
+                )
+                .values(status=TorrentRecord.status)
+                .returning(TorrentRecord.id)
+            )
+            if current is None:
+                return False
+            rows = (await session.scalars(
+                select(TorrentRecordItem).where(TorrentRecordItem.torrent_record_id == record.id)
+            )).all()
+            if results.keys() - {item.id for item in rows}:
+                raise ValueError("下载明细已变更，无法保存整批审核结果。")
+            for item in rows:
+                if item.id not in results:
+                    continue
+                result = results[item.id]
+                if isinstance(result, str):
+                    item.status = "ai_review_failed"
+                    item.last_error = result
+                    continue
+                metadata = result["metadata"]
+                item.status = "metadata_found"
+                item.metadata_title = metadata["title"]
+                item.metadata_artist = metadata.get("artist")
+                item.metadata_album = metadata.get("album")
+                item.raw_payload = {**(item.raw_payload or {}), "ai_review": result}
+                item.last_error = None
+            await self._save_torrent_failure_history(
+                session, record,
+                [item for item in rows if item.id in results and item.status == "ai_review_failed"],
+                operation_type,
+            )
+            await session.commit()
+            return True
+
+    async def record_torrent_organization_failures(
+        self, record: TorrentRecord, items: list[TorrentRecordItem], operation_type: str,
+    ) -> None:
+        async with self.database.session() as session:
+            await self._save_torrent_failure_history(session, record, items, operation_type)
+            await session.commit()
+
+    async def settle_failed_file_tasks(self, record: TorrentRecord, generation: str) -> None:
+        async with self.database.session() as session:
+            rows = (await session.execute(
+                select(TorrentRecordItem.id, TorrentRecordItem.updated_at, SystemTask.error_message)
+                .join(SystemTask,
+                      SystemTask.payload["item_id"].as_integer() == TorrentRecordItem.id)
+                .where(
+                    TorrentRecordItem.torrent_record_id == record.id,
+                    TorrentRecordItem.status.in_(("metadata_found", "organizing")),
+                    SystemTask.task_type == "FILE_ORGANIZE",
+                    SystemTask.payload["mode"].as_string() == "reviewed_download",
+                    SystemTask.payload["torrent_record_id"].as_integer() == record.id,
+                    SystemTask.payload["torrent_record_generation"].as_string() == generation,
+                    SystemTask.status.in_(("INTERRUPTED", "FAILED")),
+                    TorrentRecordItem.updated_at <= SystemTask.finished_at,
+                )
+            )).all()
+            if not rows:
+                return
+            failures = []
+            for item_id, updated_at, error in rows:
+                item = await session.scalar(
+                    update(TorrentRecordItem)
+                    .where(TorrentRecordItem.id == item_id,
+                           TorrentRecordItem.torrent_record_id == record.id,
+                           TorrentRecordItem.updated_at == updated_at,
+                           TorrentRecordItem.status.in_(("metadata_found", "organizing")))
+                    .values(status="organize_failed", last_error=error or "文件整理任务未完成。")
+                    .returning(TorrentRecordItem)
+                )
+                if item is not None:
+                    failures.append(item)
+            await self._save_torrent_failure_history(session, record, failures, "organize")
+            await session.commit()
+
+    @staticmethod
+    async def _save_torrent_failure_history(
+        session: AsyncSession, record: TorrentRecord, items: list[TorrentRecordItem],
+        operation_type: str,
+    ) -> None:
+        snapshot = (record.payload or {}).get("ai_torrent_files") or {}
+        by_path = {
+            snapshot[str(item.id)]: item for item in items
+            if item.status in {"ai_review_failed", "organize_failed"} and str(item.id) in snapshot
+        }
+        if not by_path:
+            return
+        rows = await session.scalars(select(MediaFile).where(
+            MediaFile.torrent_hash == record.torrent_hash, MediaFile.status == "failed",
+        ))
+        history = {row.source_path: row for row in rows}
+        for path, item in by_path.items():
+            row = history.get(path)
+            if row is None:
+                details = (item.raw_payload or {}).get("ai_review", {}).get("metadata") or {}
+                row = MediaFile(
+                    torrent_hash=record.torrent_hash, source_path=path, status="failed",
+                    title=details.get("title") or item.metadata_title or item.parsed_title
+                    or item.file_name, artist=details.get("artist") or item.artist,
+                    album=details.get("album") or item.metadata_album,
+                    operation_type=operation_type, metadata_payload=details,
+                )
+                session.add(row)
+            row.error_message = item.last_error
+            if not row.operation_reason:
+                row.operation_reason = (
+                    "单曲 AI 刮削失败" if item.status == "ai_review_failed" else "文件整理失败"
+                )
+
     async def replace_download_task_items(
         self,
         task_id: int,
         items: list[dict[str, Any]],
+        *,
+        preserve_existing: bool = False,
     ) -> list[TorrentRecordItem]:
         async with self.database.session() as session:
+            result = await session.execute(
+                update(TorrentRecord).where(TorrentRecord.id == task_id)
+                .values(id=TorrentRecord.id).returning(TorrentRecord)
+            )
+            record = result.scalar_one_or_none()
+            if record is None:
+                return []
             existing_result = await session.execute(
                 select(TorrentRecordItem)
                 .where(TorrentRecordItem.torrent_record_id == task_id)
                 .order_by(TorrentRecordItem.id)
             )
             existing_rows = list(existing_result.scalars().all())
+            if "ai_torrent_files" in (record.payload or {}):
+                return existing_rows
             existing_by_path = {row.file_path: row for row in existing_rows}
             seen_paths: set[str] = set()
             rows: list[TorrentRecordItem] = []
@@ -1829,21 +2244,23 @@ class SqlAlchemyMediaRepository:
                         raw_payload=dict(item.get("raw_payload") or {}),
                     )
                     session.add(row)
-                else:
+                elif not preserve_existing:
                     row.file_name = str(item["file_name"])
                     row.artist = _optional_string(item.get("artist"))
                     row.parsed_title = _optional_string(item.get("parsed_title"))
-                    row.raw_payload = dict(item.get("raw_payload") or {})
+                    row.raw_payload = {**(row.raw_payload or {}), **(item.get("raw_payload") or {})}
                     playlist_track_id = _optional_int(item.get("playlist_track_id"))
                     if playlist_track_id is not None:
                         row.playlist_track_id = playlist_track_id
                 rows.append(row)
-            for row in existing_rows:
-                if row.file_path not in seen_paths:
-                    await session.delete(row)
+            if not preserve_existing:
+                for row in existing_rows:
+                    if row.file_path not in seen_paths:
+                        await session.delete(row)
             await session.commit()
-            for row in rows:
-                await session.refresh(row)
+            if not preserve_existing:
+                for row in rows:
+                    await session.refresh(row)
             return rows
 
     async def update_download_task_item(
@@ -1871,25 +2288,66 @@ class SqlAlchemyMediaRepository:
             )
             return list(result.scalars().all())
 
+    async def list_download_tasks_without_items(self, *, ai_enabled: bool) -> list[TorrentRecord]:
+        eligible = _torrent_ai_processing()
+        if ai_enabled:
+            eligible = or_(
+                eligible,
+                TorrentRecord.status.in_(("submitted", "downloading")),
+                and_(
+                    TorrentRecord.status == "refreshing_library",
+                    TorrentRecord.payload["ai_torrent_pending"].as_boolean().is_(None),
+                ),
+            )
+        async with self.database.session() as session:
+            result = await session.execute(select(TorrentRecord).where(
+                eligible,
+                TorrentRecord.status.in_((
+                    "submitted", "downloading", "completed", "refreshing_library",
+                )),
+                ~select(TorrentRecordItem.id).where(
+                    TorrentRecordItem.torrent_record_id == TorrentRecord.id
+                ).exists(),
+            ))
+            return list(result.scalars().all())
+
     async def list_directory_capture_download_task_items(
-        self,
+        self, *, include_ai: bool = False, file_name: str,
     ) -> list[tuple[TorrentRecord, TorrentRecordItem]]:
         completed_mode = TorrentRecord.payload["auto_organize_mode"].as_string()
+        completion_ai = TorrentRecord.payload["ai_torrent_pending"].as_boolean()
         eligible_record = or_(
             TorrentRecord.status.in_(("queued", "submitted", "downloading")),
             and_(
                 TorrentRecord.status == "completed",
                 completed_mode == "directory",
+                completion_ai.is_not(None) if include_ai else true(),
             ),
         )
+        frozen = TorrentRecord.payload["ai_torrent_files"].as_string().is_not(None)
+        ai_record = and_(
+            TorrentRecord.status.in_(("completed", "refreshing_library")),
+            _torrent_ai_processing(),
+        )
+        if include_ai:
+            ai_record = or_(ai_record, and_(
+                TorrentRecord.status == "refreshing_library", completion_ai.is_(None),
+            ))
         async with self.database.session() as session:
             result = await session.execute(
                 select(TorrentRecord, TorrentRecordItem)
                 .join(TorrentRecordItem, TorrentRecordItem.torrent_record_id == TorrentRecord.id)
                 .where(
-                    eligible_record,
-                    TorrentRecordItem.status.not_in(
-                        ("organized", "organize_failed", "organize_skipped")
+                    func.lower(TorrentRecordItem.file_name) == file_name.lower(),
+                    or_(
+                        ai_record,
+                        frozen,
+                        and_(
+                            eligible_record,
+                            TorrentRecordItem.status.not_in(
+                                ("organized", "organize_failed", "organize_skipped")
+                            ),
+                        ),
                     ),
                 )
                 .order_by(TorrentRecord.id.desc(), TorrentRecordItem.id.desc())
@@ -2645,9 +3103,36 @@ class SqlAlchemyMediaRepository:
             return int(result.rowcount or 0)
 
     async def sync_playlist_download_status(
-        self, task_id: int, status: str, last_error: str | None
+        self, task_id: int, status: str, last_error: str | None, *,
+        batch_item_ids: set[int] | None = None,
     ) -> set[int]:
         async with self.database.session() as session:
+            values: dict[str, Any] = {
+                "download_status": status,
+                "torrent_record_id": None if status == "deleted" else task_id,
+                "last_checked_at": datetime.now(UTC),
+                "last_error": last_error,
+            }
+            if batch_item_ids:
+                failures = await session.execute(
+                    select(
+                        TorrentRecordItem.id, TorrentRecordItem.playlist_track_id,
+                        TorrentRecordItem.last_error,
+                    ).where(
+                        TorrentRecordItem.torrent_record_id == task_id,
+                        TorrentRecordItem.playlist_track_id.is_not(None),
+                        TorrentRecordItem.status.in_(("ai_review_failed", "organize_failed")),
+                    )
+                )
+                errors = {
+                    track_id: error or "歌单目标音轨审核或整理失败。"
+                    for item_id, track_id, error in failures if item_id in batch_item_ids
+                }
+                if errors:
+                    values["download_status"] = case(
+                        (PlaylistTrack.id.in_(errors), "failed"), else_=status,
+                    )
+                    values["last_error"] = case(errors, value=PlaylistTrack.id, else_=last_error)
             updated = await session.execute(
                 update(PlaylistTrack)
                 .where(
@@ -2655,12 +3140,7 @@ class SqlAlchemyMediaRepository:
                     PlaylistTrack.exists_in_library.is_(False),
                     PlaylistTrack.download_status != "existing",
                 )
-                .values(
-                    download_status=status,
-                    torrent_record_id=None if status == "deleted" else task_id,
-                    last_checked_at=datetime.now(UTC),
-                    last_error=last_error,
-                )
+                .values(**values)
                 .returning(PlaylistTrack.playlist_id)
             )
             playlist_ids = set(updated.scalars())
@@ -2904,15 +3384,13 @@ class SqlAlchemyMediaRepository:
     async def dashboard_summary(self) -> dict[str, Any]:
         since = datetime.now(UTC) - timedelta(days=7)
         async with self.database.session() as session:
-            completed_mode = TorrentRecord.payload["auto_organize_mode"].as_string()
             active_download_condition = and_(
                 TorrentRecord.status.not_in(
                     ("library_refreshed", "library_refresh_skipped", "interrupted")
                 ),
                 or_(
                     TorrentRecord.status != "completed",
-                    completed_mode.is_(None),
-                    completed_mode != "directory",
+                    _completed_download_needs_processing(),
                 ),
             )
             library_total = await session.execute(

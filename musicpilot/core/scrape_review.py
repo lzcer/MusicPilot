@@ -17,6 +17,10 @@ def required_tag_fields(fields: tuple[TagField, ...]) -> tuple[TagField, ...]:
     return fields if "title" in fields else ("title", *fields)
 
 
+class TorrentAiReviewError(RuntimeError):
+    """The batch reviewer could not produce a response for this torrent."""
+
+
 class AiSettings(BaseModel):
     model_config = ConfigDict(frozen=True, str_strip_whitespace=True)
 
@@ -37,7 +41,19 @@ class ScrapeReview:
     candidate: TrackMetadata | None = None
 
 
+@dataclass(frozen=True)
+class TorrentReviewFile:
+    relative_path: str
+    tags: TrackMetadata | None
+    read_error: str | None = None
+
+
 ReviewFile = Callable[
     [TrackMetadata, dict[str, Any], tuple[TagField, ...], tuple[TagField, ...]],
     Awaitable[ScrapeReview],
+]
+
+ReviewBatch = Callable[
+    [dict[int, TorrentReviewFile], dict[str, Any], tuple[TagField, ...], tuple[TagField, ...]],
+    Awaitable[dict[int, ScrapeReview | str]],
 ]

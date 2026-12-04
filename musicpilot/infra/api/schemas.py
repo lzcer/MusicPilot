@@ -219,6 +219,8 @@ class DownloadTaskResponse(BaseModel):
     save_path: str | None = None
     source: str = ""
     last_error: str | None = None
+    can_retry_processing: bool = False
+    ai_torrent_pending: bool = False
     auto_organize_mode: Literal["downloader", "directory"] | None = None
 
 

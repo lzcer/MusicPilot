@@ -23,7 +23,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 from html import escape
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from secrets import compare_digest, token_urlsafe
 from typing import Any, Literal
 from urllib.parse import quote, unquote, urlparse
@@ -33,6 +33,7 @@ import httpx
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import HTMLResponse, StreamingResponse
 from opencc import OpenCC
+from pydantic import TypeAdapter
 from sqlalchemy.exc import IntegrityError
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.routing import Route
@@ -123,7 +124,7 @@ from musicpilot.core.events import NotifyEvent, SearchEvent, SearchResult
 from musicpilot.core.metadata import MetadataCascade
 from musicpilot.core.pipeline import MusicPipeline
 from musicpilot.core.processor import MediaProcessor
-from musicpilot.core.scrape_review import AiSettings, ReviewFile
+from musicpilot.core.scrape_review import AiSettings, ScrapeReview, TorrentAiReviewError
 from musicpilot.core.scraping import (
     AUDIO_EXTENSIONS,
     AlbumIdentityLease,
@@ -305,12 +306,11 @@ from musicpilot.infra.db.repositories import (
 from musicpilot.infra.metadata_mcp import MetadataMcp
 from musicpilot.infra.scheduler import SubscriptionScheduler
 from musicpilot.ports.discovery import (
-    DiscoveryChartItem,
     DiscoveryChartPage,
     DiscoveryItemDetail,
     DiscoveryResourceType,
 )
-from musicpilot.ports.downloader import Downloader, DownloadState, DownloadStatus
+from musicpilot.ports.downloader import Downloader, DownloadState, DownloadStatus, TorrentFile
 from musicpilot.ports.media_server import (
     MEDIA_SERVER_TRACK_PAGE_SIZE,
     MediaServerClient,
@@ -339,7 +339,11 @@ DOWNLOAD_ITEM_ORGANIZE_TERMINAL_STATUSES = {
     "organized",
     "organize_failed",
     "organize_skipped",
+    "ai_review_failed",
 }
+TORRENT_SCRAPE = "DOWNLOAD_TORRENT_SCRAPE"
+TORRENT_ORGANIZE = "DOWNLOAD_TORRENT_ORGANIZE"
+_STORED_SCRAPE_REVIEW = TypeAdapter(ScrapeReview)
 DOWNLOAD_ITEM_TASK_PRIORITY = 50
 DIRECTORY_CAPTURE_TASK_PRIORITY = 50
 DOWNLOAD_REFRESH_TASK_PRIORITY = 40
@@ -880,14 +884,11 @@ class DownloadItemScrapeExecutor:
             _optional_string(payload.get("source_file")) if payload.get("organize_after_scrape")
             else None
         )
-        ai_file_review = False
-        if source_file:
-            config = scraping_config_from_payload(await self.state.repository.get_system_settings())
-            ai_file_review = config.enabled and config.ai_enabled
-        if ai_file_review:
-            item = await self.state.repository.get_download_task_item(item_id)
-        else:
-            item = await _scrape_download_task_item(self.state, item_id)
+        record_id = _optional_int(payload.get("torrent_record_id"))
+        record = await self.state.repository.get_download_task(record_id) if record_id else None
+        if record and await _uses_torrent_ai(self.state, record):
+            return TaskExecutionResult(result={"item_id": item_id, "status": "torrent_processing"})
+        item = await _scrape_download_task_item(self.state, item_id)
         next_tasks: list[TaskCreate] = []
         if item is not None and source_file:
             record = await self.state.repository.get_download_task(item.torrent_record_id)
@@ -1035,20 +1036,175 @@ class FileOrganizeExecutor:
         task_name = str(payload.get("task_name") or "download")
         if task_id is None or item_id is None or not source_file:
             raise ValueError("File organize task payload is incomplete.")
-        item = await _organize_download_task_item(
-            self.state,
-            task_id,
-            item_id,
-            Path(source_file),
-            task_name,
-        )
-        await _finalize_download_refresh_if_ready(self.state, task_id)
+        record = await self.state.repository.get_download_task(task_id)
+        if payload.get("mode") == "reviewed_download":
+            if record is None or _download_task_generation(record) != payload.get(
+                "torrent_record_generation"
+            ):
+                return TaskExecutionResult(result={"item_id": item_id, "status": "stale"})
+            item = await self.state.repository.get_download_task_item(item_id)
+            if item is None or item.torrent_record_id != record.id:
+                return TaskExecutionResult(result={"item_id": item_id, "status": "missing"})
+            item = await _organize_reviewed_download_item(
+                self.state, record, item, Path(source_file),
+            )
+            await _finalize_download_refresh_if_ready(self.state, task_id)
+            if item is not None and item.status == "organize_failed":
+                raise RuntimeError(item.last_error or "文件整理失败")
+        elif record and await _uses_torrent_ai(self.state, record):
+            return TaskExecutionResult(result={"item_id": item_id, "status": "torrent_processing"})
+        else:
+            item = await _organize_download_task_item(
+                self.state, task_id, item_id, Path(source_file), task_name,
+            )
+            await _finalize_download_refresh_if_ready(self.state, task_id)
         return TaskExecutionResult(
             result={
                 "torrent_record_id": task_id,
                 "item_id": item_id,
                 "status": item.status if item is not None else "missing",
             }
+        )
+
+
+def _torrent_processing_task(record: TorrentRecord, task_type: str) -> TaskCreate:
+    generation = _download_task_generation(record)
+    files = record.payload["ai_torrent_files"]
+    resources = [f"download-item:{item_id}" for item_id in files]
+    resources.extend(_scraping_file_resource_key(Path(path)) for path in files.values())
+    return TaskCreate(
+        task_type=task_type,
+        payload={"torrent_record_id": record.id, "torrent_record_generation": generation},
+        resource_keys=sorted(set(resources)),
+        priority=DOWNLOAD_ITEM_TASK_PRIORITY,
+        max_attempts=3,
+        idempotency_key=f"{task_type}:{record.id}:{generation}",
+    )
+
+
+def _reviewed_file_organize_task(
+    record: TorrentRecord, item_id: int, path: Path,
+) -> TaskCreate:
+    generation = _download_task_generation(record)
+    return TaskCreate(
+        task_type="FILE_ORGANIZE",
+        payload={
+            "mode": "reviewed_download", "torrent_record_id": record.id,
+            "torrent_record_generation": generation, "task_name": record.name,
+            "item_id": item_id, "source_file": str(path),
+        },
+        resource_keys=[f"download-item:{item_id}", _scraping_file_resource_key(path)],
+        priority=DOWNLOAD_ITEM_TASK_PRIORITY, max_attempts=1,
+        idempotency_key=f"reviewed-file-organize:{record.id}:{generation}:{item_id}",
+    )
+
+
+async def _schedule_ai_torrent(state: AppState, record: TorrentRecord) -> None:
+    generation = _download_task_generation(record)
+    stages = ("scrape", "organize", "finalize")
+    first = record.payload.get("ai_torrent_retry_stage", "scrape")
+    task_types = {"scrape": TORRENT_SCRAPE, "organize": TORRENT_ORGANIZE,
+                  "finalize": "download-finalize-library"}
+    for stage in stages[stages.index(first):]:
+        task_type = task_types[stage]
+        key = f"{task_type}:{record.id}:{generation}"
+        existing = await state.repository.get_system_task_by_idempotency_key(key)
+        if existing is None:
+            if stage == "finalize":
+                await state.repository.settle_failed_file_tasks(record, generation)
+                await _finalize_download_refresh_if_ready(state, record.id)
+                return
+            if stage == first:
+                await state.task_manager.enqueue(_torrent_processing_task(record, task_type))
+                return
+            continue
+        if existing.status in {"FAILED", "INTERRUPTED"}:
+            updated = await state.repository.fail_torrent_processing(
+                record.id, record.created_at, int(record.payload.get("ai_torrent_retry", 0)),
+                "interrupted" if existing.status == "INTERRUPTED" else "failed",
+                existing.error_message,
+            )
+            if updated is not None:
+                await _sync_playlist_tracks_for_download_task(state, updated)
+            return
+        if existing.status != "SUCCEEDED":
+            return
+
+
+class TorrentProcessingExecutor:
+    def __init__(self, state: AppState) -> None:
+        self.state = state
+
+    async def execute(self, task: SystemTask) -> TaskExecutionResult:
+        task_id = int(task.payload["torrent_record_id"])
+        record = await self.state.repository.get_download_task(task_id)
+        if record is None or _download_task_generation(record) != task.payload.get(
+            "torrent_record_generation"
+        ):
+            return TaskExecutionResult(result={"status": "stale"})
+        paths = {int(key): Path(path) for key, path in record.payload["ai_torrent_files"].items()}
+        items = [
+            item for item in await self.state.repository.list_download_task_items(record.id)
+            if item.id in paths
+        ]
+        if not items or len(items) != len(paths):
+            raise ValueError("种子文件清单与下载明细不一致。")
+        if task.task_type == TORRENT_SCRAPE:
+            try:
+                return await self._scrape(record, items, paths)
+            except TorrentAiReviewError as exc:
+                if task.attempts >= task.max_attempts:
+                    failed = await self.state.repository.fail_torrent_processing(
+                        record.id, record.created_at,
+                        int(record.payload.get("ai_torrent_retry", 0)),
+                        "failed", str(exc), ai_review_failed=True,
+                    )
+                    if failed:
+                        await _sync_playlist_tracks_for_download_task(self.state, failed)
+                raise
+        tasks = [_reviewed_file_organize_task(record, item.id, paths[item.id]) for item in items
+                 if (item.raw_payload or {}).get("ai_review")
+                 and item.status not in {"organized", "organize_skipped"}]
+        if not tasks:
+            await _finalize_download_refresh_if_ready(self.state, record.id)
+        return TaskExecutionResult(next_tasks=tasks)
+
+    async def _scrape(
+        self, record: TorrentRecord, items: list[TorrentRecordItem], paths: dict[int, Path]
+    ) -> TaskExecutionResult:
+        pending = {
+            item.id for item in items if item.status not in {
+                "organized", "organize_skipped", "ai_review_failed"
+            } and not (item.raw_payload or {}).get("ai_review")
+        }
+        ready = {item.id for item in items if (item.raw_payload or {}).get("ai_review")
+                 and item.status not in {"organized", "organize_skipped"}}
+        if pending:
+            config = scraping_config_from_payload(await self.state.repository.get_system_settings())
+            files = {item.id: (paths[item.id], item.file_path) for item in items}
+            reviews = await self.state.scraper.review_torrent(files, config)
+            if set(reviews) != set(files):
+                raise ValueError("整批审核返回的文件标识与种子不一致。")
+            changes: dict[int, dict[str, Any] | str] = {}
+            for item_id in pending:
+                review = reviews[item_id]
+                if isinstance(review, str):
+                    changes[item_id] = review
+                else:
+                    changes[item_id] = _STORED_SCRAPE_REVIEW.dump_python(review, mode="json")
+                    ready.add(item_id)
+            if not await self.state.repository.save_torrent_reviews(
+                record, changes, operation_type=config.mode,
+            ):
+                return TaskExecutionResult(result={"status": "stale"})
+        if not ready:
+            await _finalize_download_refresh_if_ready(self.state, record.id)
+        return TaskExecutionResult(
+            result={"torrent_record_id": record.id, "files": len(items), "reviewed": len(pending)},
+            next_tasks=[
+                _reviewed_file_organize_task(record, item_id, paths[item_id])
+                for item_id in sorted(ready)
+            ],
         )
 
 
@@ -1077,6 +1233,9 @@ class DownloadRefreshLibraryExecutor:
                     "status": "stale",
                 }
             )
+        if await _uses_torrent_ai(self.state, record):
+            await _schedule_download_refresh_library(self.state, record)
+            return TaskExecutionResult(result={"torrent_record_id": task_id})
         await _refresh_library_for_task(
             self.state,
             record,
@@ -1226,6 +1385,8 @@ class AppState:
             ManualFileScrapeExecutor(self),
         )
         self.task_executors.register("FILE_ORGANIZE", FileOrganizeExecutor(self))
+        self.task_executors.register(TORRENT_SCRAPE, TorrentProcessingExecutor(self))
+        self.task_executors.register(TORRENT_ORGANIZE, TorrentProcessingExecutor(self))
         self.task_executors.register(
             "DOWNLOAD_REFRESH_LIBRARY",
             DownloadRefreshLibraryExecutor(self),
@@ -1378,13 +1539,14 @@ class AppState:
         self.ai_request_queue = AiRequestQueue(AiSettings().max_concurrency)
 
         @lru_cache(maxsize=1)
-        def reviewer_for(ai: AiSettings) -> ReviewFile:
+        def agent_for(ai: AiSettings) -> ScrapeAgent:
             return ScrapeAgent(
                 model=ai.model, api_key=ai.api_key, base_url=ai.base_url,
                 lookup=self.metadata_mcp.lookup, request_queue=self.ai_request_queue,
-            ).review
+            )
 
-        self.scraper.reviewer_for = reviewer_for
+        self.scraper.reviewer_for = lambda ai: agent_for(ai).review
+        self.scraper.batch_reviewer_for = lambda ai: agent_for(ai).review_batch
         self.configured_notifiers: tuple[TelegramHttpNotifier, ...] = ()
         self.bots: tuple[TelegramBotAdapter, ...] = ()
         self._bots_started = False
@@ -2243,6 +2405,7 @@ def create_app() -> FastAPI:
         state.add_log("system", "MusicPilot started")
         await state.database.create_all()
         await state.database.migrate_phase_one_schema()
+        await state.repository.migrate_torrent_failure_history()
         await state.migrate_legacy_runtime_config()
         saved = await state.repository.get_system_settings()
         ai = AiSettings.model_validate(saved.get("ai", {}))
@@ -3027,7 +3190,30 @@ def create_app() -> FastAPI:
     @app.get("/api/downloads", response_model=list[DownloadTaskResponse])
     async def downloads() -> list[DownloadTaskResponse]:
         tasks = await state.repository.list_download_tasks()
-        return [_download_task_response(item) for item in tasks]
+        retryable = await state.repository.retryable_torrent_ids()
+        return [_download_task_response(item, can_retry=item.id in retryable) for item in tasks]
+
+    @app.post(
+        "/api/downloads/{task_id}/retry-processing",
+        status_code=202, response_model=DownloadTaskResponse,
+    )
+    async def retry_download_processing(task_id: int) -> DownloadTaskResponse:
+        if await state.repository.get_download_task(task_id) is None:
+            raise HTTPException(status_code=404, detail="下载任务不存在。")
+        config = scraping_config_from_payload(await state.repository.get_system_settings())
+        if not config.enabled:
+            raise HTTPException(status_code=409, detail="请先开启刮削。")
+        try:
+            record = await state.repository.retry_torrent_processing(
+                task_id, ai_enabled=config.ai_enabled,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if record is None:
+            raise HTTPException(status_code=409, detail="仅整批 AI 刮削调用失败时可重试种子。")
+        await _sync_playlist_tracks_for_download_task(state, record)
+        await _schedule_ai_torrent(state, record)
+        return _download_task_response(record)
 
     @app.get("/api/downloads/{task_id}/items", response_model=list[DownloadTaskItemResponse])
     async def download_items(task_id: int) -> list[DownloadTaskItemResponse]:
@@ -4666,7 +4852,21 @@ def create_app() -> FastAPI:
         config = scraping_config_from_payload(settings_payload)
         if not config.enabled:
             raise HTTPException(status_code=409, detail="请先在刮削设置中开启刮削")
-        source_files = tuple(dict.fromkeys(Path(rec.source_path) for rec in media_records))
+        failed_hashes = {
+            rec.torrent_hash for rec in media_records if rec.torrent_hash and rec.status == "failed"
+        }
+        stored_items = await state.repository.reviewed_download_sources(failed_hashes)
+        reviewed: dict[tuple[int, str], dict[int, Path]] = {}
+        retry_records = []
+        for rec in media_records:
+            source = Path(rec.source_path)
+            item = stored_items.get((rec.torrent_hash or "", source))
+            if rec.status == "failed" and item is not None and rec.torrent_hash:
+                group = reviewed.setdefault((item.torrent_record_id, rec.torrent_hash), {})
+                group[item.id] = source
+            else:
+                retry_records.append(rec)
+        source_files = tuple(dict.fromkeys(Path(rec.source_path) for rec in retry_records))
         source_file_checks = await asyncio.gather(
             *(asyncio.to_thread(source_file.is_file) for source_file in source_files)
         )
@@ -4689,23 +4889,25 @@ def create_app() -> FastAPI:
             )
         exclude_library_paths: list[Path] = []
         try:
-            for media in media_records:
+            summaries = [
+                await _retry_reviewed_media(state, task_id, torrent_hash, items)
+                for (task_id, torrent_hash), items in reviewed.items()
+            ]
+            for media in retry_records:
                 exclude_library_paths.extend(
                     await _prepare_media_record_reorganize(state, media, config)
                 )
-            summary = await _scrape_manual_source_files(
-                state,
-                config,
-                f"retry {len(source_files)} files",
-                source_files,
-                exclude_library_paths=tuple(dict.fromkeys(exclude_library_paths)),
-            )
+            if source_files:
+                summaries.append(await _scrape_manual_source_files(
+                    state, config, f"retry {len(source_files)} files", source_files,
+                    exclude_library_paths=tuple(dict.fromkeys(exclude_library_paths)),
+                ))
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(status_code=502, detail=f"重试失败：{exc}") from exc
         return MediaRetryResponse(
             total=len(media_records),
-            source_files=summary.source_files,
-            failed_files=summary.failed_files,
+            source_files=sum(summary.source_files for summary in summaries),
+            failed_files=sum(summary.failed_files for summary in summaries),
         )
 
     @app.get("/api/media/metadata-search", response_model=MediaMetadataSearchResponse)
@@ -5083,8 +5285,14 @@ def create_app() -> FastAPI:
             torrent_hash=torrent_hash,
             save_path=download_path,
             auto_organize=scraping_config.auto_organize,
+            ai_torrent=scraping_config.enabled and scraping_config.ai_enabled,
         )
         await _sync_playlist_tracks_for_download_task(state, task)
+        if (
+            task.status in {"completed", "refreshing_library"}
+            and await _uses_torrent_ai(state, task)
+        ):
+            await _schedule_download_refresh_library(state, task)
         state.add_log("transfer", f"Download completed webhook accepted: {torrent_hash}")
         return {"status": "accepted", "torrent_hash": torrent_hash}
 
@@ -6072,9 +6280,11 @@ async def _execute_playlist_download(
         seen: set[tuple[str, str]] = set()
         settings = await state.repository.get_system_settings()
         max_size_bytes = int(settings["search"]["auto_select_max_size_mb"]) * 1024**2
+        scraping = scraping_config_from_payload(settings)
+        include_target_paths = scraping.enabled and scraping.ai_enabled
         for media in await _playlist_media_candidates(state, track):
             async for site_name, results in _iter_metadata_download_results_by_site(
-                state, media, track, max_size_bytes
+                state, media, track, max_size_bytes, include_target_paths=include_target_paths,
             ):
                 candidates = [result for result in results if result.identity_key not in seen]
                 seen.update(result.identity_key for result in candidates)
@@ -6175,6 +6385,8 @@ async def _iter_metadata_download_results_by_site(
     media: MediaCandidateResponse,
     track: PlaylistTrack,
     max_size_bytes: int,
+    *,
+    include_target_paths: bool = False,
 ) -> AsyncIterator[tuple[str, list[SearchResult]]]:
     keywords = _metadata_search_keywords(media)
     if not keywords:
@@ -6206,7 +6418,9 @@ async def _iter_metadata_download_results_by_site(
                 if item.size_bytes is None or item.size_bytes <= max_size_bytes
             ]
         if agent:
-            ranked = await agent.candidates(deduped, select=True)
+            ranked = await agent.candidates(
+                deduped, select=True, include_target_paths=include_target_paths,
+            )
             state.add_log(
                 "playlist", f"AI 选种：{site_name}，按顺序尝试 {len(ranked)} 个候选"
             )
@@ -6251,8 +6465,9 @@ async def _try_playlist_candidate_download(
     submitted = False
     try:
         torrent_data = await _download_playlist_candidate_torrent_file(state, resource)
+        target_path = result.playlist_target_path
+        files = _torrent_preview_files(torrent_data) if max_size_bytes or target_path else []
         if max_size_bytes:
-            files = _torrent_preview_files(torrent_data)
             if not files or any(item.size_bytes is None or item.size_bytes < 0 for item in files):
                 raise ValueError("无法核实种子大小，已跳过该候选。")
             if sum(item.size_bytes or 0 for item in files) > max_size_bytes:
@@ -6281,20 +6496,30 @@ async def _try_playlist_candidate_download(
                 "WARNING",
             )
             return None
-        submitted_task = await _scrape_playlist_candidate_items(
-            state,
-            task,
-            track,
-            resource,
-            torrent_data,
-            item_ids,
-        )
-        submitted = submitted_task is not None
-        if submitted_task is None:
+        item_id = await _playlist_candidate_path_item_id(state, task.id, target_path, files)
+        if item_id is None:
+            item_id = await _scrape_playlist_candidate_items(state, task, track, item_ids)
+        if item_id is None:
             state.add_log(
                 "playlist",
                 f"Playlist candidate rejected: task={task.id}, track={track.title}",
             )
+            return None
+        bound_item = await state.repository.update_download_task_item(
+            item_id, playlist_track_id=track.id,
+        )
+        if bound_item is None:
+            raise ValueError("歌单目标音频明细已不存在。")
+        submitted_task = await _submit_playlist_candidate_to_downloader(
+            state, task, resource, torrent_data,
+        )
+        submitted = True
+        await _bind_playlist_track_to_task(state, track.id, submitted_task, last_error=None)
+        state.add_log(
+            "playlist",
+            f"Playlist candidate accepted: task={submitted_task.id}, track={track.title}, "
+            f"item={item_id}",
+        )
         return submitted_task
     finally:
         state._active_playlist_candidate_ids.discard(task.id)
@@ -6458,15 +6683,29 @@ async def _download_playlist_candidate_torrent_file(
     )
 
 
+async def _playlist_candidate_path_item_id(
+    state: AppState, task_id: int, path: str | None, files: list[TorrentFileResponse],
+) -> int | None:
+    if not path or "\\" in path or re.match(r"^[A-Za-z]:", path):
+        return None
+    if any(part in {"", ".", ".."} for part in path.split("/")):
+        return None
+    if sum(file.path == path for file in files) != 1:
+        return None
+    items = await state.repository.list_download_task_items(task_id)
+    matches = [item.id for item in items if item.file_path == path]
+    if len(matches) != 1:
+        return None
+    state.add_log("playlist", f"AI 选种路径已核实：task={task_id}, item={matches[0]}, path={path}")
+    return matches[0]
+
+
 async def _scrape_playlist_candidate_items(
     state: AppState,
     task: TorrentRecord,
     track: PlaylistTrack,
-    resource: dict[str, Any],
-    torrent_data: bytes,
     item_ids: list[int],
-) -> TorrentRecord | None:
-    submitted_task: TorrentRecord | None = None
+) -> int | None:
     state.add_log(
         "playlist",
         "Playlist candidate pre-scraping started: "
@@ -6503,31 +6742,13 @@ async def _scrape_playlist_candidate_items(
             f"track={_playlist_track_log_text(track)}, "
             f"item_title={item.metadata_title or item.parsed_title or item.file_name}",
         )
-        updated_item = await state.repository.update_download_task_item(
-            item.id,
-            playlist_track_id=track.id,
-        )
-        submitted_task = await _submit_playlist_candidate_to_downloader(
-            state,
-            task,
-            resource,
-            torrent_data,
-        )
-        await _bind_playlist_track_to_task(state, track.id, submitted_task, last_error=None)
-        state.add_log(
-            "playlist",
-            "Playlist candidate accepted: "
-            f"task={submitted_task.id}, track={track.title}, "
-            f"item={updated_item.id if updated_item else item.id}",
-        )
-        break
-    if submitted_task is None:
-        state.add_log(
-            "playlist",
-            "Playlist candidate pre-scraping completed without target: "
-            f"task={task.id}, track={_playlist_track_log_text(track)}",
-        )
-    return submitted_task
+        return item.id
+    state.add_log(
+        "playlist",
+        "Playlist candidate pre-scraping completed without target: "
+        f"task={task.id}, track={_playlist_track_log_text(track)}",
+    )
+    return None
 
 
 async def _submit_playlist_candidate_to_downloader(
@@ -6642,6 +6863,14 @@ async def _sync_interrupted_system_task(state: AppState, task: SystemTask) -> No
     if task.task_type in {"DOWNLOAD_ITEM_SCRAPE", "FILE_ORGANIZE"}:
         item_id = _optional_int(payload.get("item_id"))
         task_id = _optional_int(payload.get("torrent_record_id"))
+        if payload.get("mode") == "reviewed_download" and task_id is not None:
+            record = await state.repository.get_download_task(task_id)
+            if record and _download_task_generation(record) == payload["torrent_record_generation"]:
+                await state.repository.settle_failed_file_tasks(
+                    record, _download_task_generation(record),
+                )
+                await _finalize_download_refresh_if_ready(state, task_id)
+            return
         if item_id is not None:
             await state.repository.update_download_task_item(
                 item_id,
@@ -6657,6 +6886,18 @@ async def _sync_interrupted_system_task(state: AppState, task: SystemTask) -> No
             if record is not None:
                 await _sync_playlist_tracks_for_download_task(state, record)
         return
+    if task.task_type in {TORRENT_SCRAPE, TORRENT_ORGANIZE, "DOWNLOAD_FINALIZE_LIBRARY"}:
+        task_id = _optional_int(payload.get("torrent_record_id"))
+        record = await state.repository.get_download_task(task_id) if task_id else None
+        if record and (record.payload or {}).get("ai_torrent_files"):
+            if _download_task_generation(record) == payload.get("torrent_record_generation"):
+                updated = await state.repository.fail_torrent_processing(
+                    record.id, record.created_at, int(record.payload.get("ai_torrent_retry", 0)),
+                    "interrupted", reason,
+                )
+                if updated:
+                    await _sync_playlist_tracks_for_download_task(state, updated)
+            return
     if task.task_type == "DOWNLOAD_REFRESH_LIBRARY":
         task_id = _optional_int(payload.get("torrent_record_id"))
         if task_id is None:
@@ -6696,7 +6937,15 @@ async def _sync_playlist_tracks_for_download_task(
         if status in {"failed", "deleted", "interrupted", "source_directory_not_found"}
         else None
     )
-    playlist_ids = await state.repository.sync_playlist_download_status(task.id, status, last_error)
+    frozen = (task.payload or {}).get("ai_torrent_files")
+    batch_item_ids = None
+    if isinstance(frozen, dict) and status in {
+        "library_refreshed", "library_refresh_skipped", "failed",
+    }:
+        batch_item_ids = {int(key) for key in frozen}
+    playlist_ids = await state.repository.sync_playlist_download_status(
+        task.id, status, last_error, batch_item_ids=batch_item_ids,
+    )
     for playlist_id in playlist_ids:
         await _update_playlist_download_completion(state, playlist_id)
 
@@ -7381,6 +7630,8 @@ async def _schedule_download_task_item_scraping(
 ) -> None:
     if task_id is None or not item_ids:
         return
+    if await _uses_torrent_ai(state, await state.repository.get_download_task(task_id)):
+        return
     pending_ids = set(item_ids)
     items = await state.repository.list_download_task_items(task_id)
     eligible_ids = {
@@ -7396,7 +7647,12 @@ async def _schedule_download_task_item_scraping(
 
 async def _restore_pending_download_item_scrapes(state: AppState) -> None:
     restored = 0
+    ai_enabled = await _uses_torrent_ai(state)
     for task in await state.repository.list_unfinished_download_tasks():
+        if _record_uses_torrent_ai(task, ai_enabled):
+            if task.status in {"completed", "refreshing_library"}:
+                await _schedule_download_refresh_library(state, task)
+            continue
         scheduled, _incomplete = await _schedule_pending_download_task_item_scrapes(
             state,
             task.id,
@@ -7407,6 +7663,24 @@ async def _restore_pending_download_item_scrapes(state: AppState) -> None:
             "metadata",
             f"Restored pending download item metadata scrape tasks: count={restored}",
         )
+
+
+def _record_uses_torrent_ai(task: TorrentRecord, enabled: bool) -> bool:
+    payload = task.payload or {}
+    if isinstance(payload.get("ai_torrent_files"), dict):
+        return True
+    decision = payload.get("ai_torrent_pending")
+    if isinstance(decision, bool):
+        return decision
+    if task.status == "completed" and payload.get("auto_organize_mode") == "directory":
+        return False
+    return enabled
+
+
+async def _uses_torrent_ai(state: AppState, task: TorrentRecord | None = None) -> bool:
+    config = scraping_config_from_payload(await state.repository.get_system_settings())
+    enabled = config.enabled and config.ai_enabled
+    return _record_uses_torrent_ai(task, enabled) if task is not None else enabled
 
 
 async def _schedule_pending_download_task_item_scrapes(
@@ -7707,17 +7981,96 @@ async def _directory_capture_next_task(
     file_generation: str,
     event_id: str,
 ) -> tuple[TaskCreate | None, dict[str, object]]:
-    candidates = await state.repository.list_directory_capture_download_task_items()
-    matches = [
-        (record, item)
-        for record, item in candidates
-        if _source_file_matches_torrent_item(source_file, item)
-    ]
+    ai_enabled = await _uses_torrent_ai(state)
+    downloader = await state.repository.default_downloader()
+    pending_records = []
+    if state.downloader is not None:
+        unlisted = await state.repository.list_download_tasks_without_items(ai_enabled=ai_enabled)
+        for record in unlisted:
+            if _is_pending_hash(record.torrent_hash):
+                continue
+            save_path = Path(record.save_path) if record.save_path else None
+            root = _torrent_local_save_root(save_path, downloader)
+            try:
+                inventory = await state.downloader.list_files(record.torrent_hash or "")
+            except Exception as exc:  # noqa: BLE001
+                state.add_log("directory", f"读取种子 {record.id} 的文件清单失败：{exc}", "WARNING")
+                inventory = ()
+            if not inventory and root is not None and record.name and (
+                source_file == root / record.name or source_file.is_relative_to(root / record.name)
+            ):
+                pending_records.append(record.id)
+            rows = []
+            for file in inventory:
+                path = _torrent_relative_audio_path(file.path)
+                if path is not None:
+                    rows.append({
+                        "file_path": path.as_posix(), "file_name": path.name,
+                        "parsed_title": _title_from_audio_filename(path.name),
+                        "raw_payload": {"size": file.size},
+                    })
+            if rows:
+                await state.repository.replace_download_task_items(
+                    record.id, rows, preserve_existing=True,
+                )
+    candidates = await state.repository.list_directory_capture_download_task_items(
+        include_ai=ai_enabled, file_name=source_file.name,
+    )
+    matches = []
+    exact_matches = []
+    for record, item in candidates:
+        frozen = (record.payload or {}).get("ai_torrent_files")
+        if isinstance(frozen, dict):
+            path = frozen.get(str(item.id))
+            if not path or Path(path) != source_file:
+                continue
+            if record.status not in {"completed", "refreshing_library"}:
+                finished_at = record.library_refreshed_at or record.updated_at
+                if finished_at.tzinfo is None:
+                    finished_at = finished_at.replace(tzinfo=UTC)
+                if (await asyncio.to_thread(source_file.stat)).st_mtime > finished_at.timestamp():
+                    continue
+            exact_matches.append((record, item))
+        elif not _source_file_matches_torrent_item(source_file, item):
+            continue
+        elif _record_uses_torrent_ai(record, ai_enabled):
+            relative = _torrent_relative_audio_path(Path(item.file_path))
+            if relative is None:
+                continue
+            save_path = Path(record.save_path) if record.save_path else None
+            if (
+                save_path is None and state.downloader is not None
+                and not _is_pending_hash(record.torrent_hash)
+            ):
+                try:
+                    status = await state.downloader.get_status(record.torrent_hash or "")
+                    save_path = status.save_path
+                except Exception as exc:  # noqa: BLE001
+                    state.add_log("directory", f"读取种子 {record.id} 的目录失败：{exc}", "WARNING")
+            root = _torrent_local_save_root(save_path, downloader)
+            expected = root / relative if root is not None else None
+            if expected == source_file:
+                exact_matches.append((record, item))
+            else:
+                if len(relative.parts) == 1 or (
+                    expected is not None and await asyncio.to_thread(expected.is_file)
+                ):
+                    continue
+                size = (item.raw_payload or {}).get("size")
+                if size and (await asyncio.to_thread(source_file.stat)).st_size != size:
+                    continue
+        matches.append((record, item))
+    if exact_matches:
+        matches = exact_matches
     if len(matches) == 1:
         record, item = matches[0]
         next_task: TaskCreate | None = None
         route = "download_existing"
-        if item.status in DOWNLOAD_ITEM_SCRAPE_INCOMPLETE_STATUSES:
+        if _record_uses_torrent_ai(record, ai_enabled):
+            route = "download_torrent"
+            if "ai_torrent_files" not in (record.payload or {}):
+                await state.repository.record_torrent_file_capture(record.id, item.id, source_file)
+        elif item.status in DOWNLOAD_ITEM_SCRAPE_INCOMPLETE_STATUSES:
             next_task = TaskCreate(
                 task_type="DOWNLOAD_ITEM_SCRAPE",
                 payload={
@@ -7759,6 +8112,11 @@ async def _directory_capture_next_task(
             "matched_count": 1,
         }
 
+    if not matches and pending_records:
+        return None, {
+            "route": "download_torrent_waiting", "source_file": str(source_file),
+            "torrent_record_ids": pending_records, "matched_count": 0,
+        }
     next_task = await _directory_capture_manual_task_if_needed(
         state,
         source_file,
@@ -7955,7 +8313,9 @@ def _download_task_generation(task: TorrentRecord) -> str:
         return "unknown"
     if created_at.tzinfo is None:
         created_at = created_at.replace(tzinfo=UTC)
-    return created_at.astimezone(UTC).strftime("%Y%m%d%H%M%S%f")
+    value = created_at.astimezone(UTC).strftime("%Y%m%d%H%M%S%f")
+    retry = (task.payload or {}).get("ai_torrent_retry", 0)
+    return f"{value}:retry:{retry}" if retry else value
 
 
 def _download_item_generation(item: TorrentRecordItem) -> str:
@@ -8504,11 +8864,9 @@ def _download_task_item_reference_metadata(item: TorrentRecordItem) -> TrackMeta
 
 
 def _torrent_audio_items(torrent_data: bytes) -> list[dict[str, object]]:
-    info = _torrent_info(torrent_data)
     items: list[dict[str, object]] = []
-    if info is not None:
-        for file in _torrent_v1_files(info):
-            _append_torrent_audio_item(items, file.path, file.size_bytes)
+    for file in _torrent_preview_files(torrent_data):
+        _append_torrent_audio_item(items, file.path, file.size_bytes)
     return items
 
 
@@ -9303,7 +9661,9 @@ def _system_task_response(item: SystemTask) -> SystemTaskResponse:
     )
 
 
-def _download_task_response(item: TorrentRecord) -> DownloadTaskResponse:
+def _download_task_response(
+    item: TorrentRecord, *, can_retry: bool = False,
+) -> DownloadTaskResponse:
     torrent_hash = None if _is_pending_hash(item.torrent_hash) else item.torrent_hash
     raw_auto_organize_mode = (item.payload or {}).get("auto_organize_mode")
     auto_organize_mode = (
@@ -9313,6 +9673,8 @@ def _download_task_response(item: TorrentRecord) -> DownloadTaskResponse:
     )
     return DownloadTaskResponse(
         id=item.id,
+        can_retry_processing=can_retry,
+        ai_torrent_pending=item.status == "completed" and _record_uses_torrent_ai(item, False),
         torrent_hash=torrent_hash,
         name=item.name,
         creation_type=item.creation_type,
@@ -9328,6 +9690,10 @@ def _download_task_response(item: TorrentRecord) -> DownloadTaskResponse:
 
 def _download_task_item_response(item: TorrentRecordItem) -> DownloadTaskItemResponse:
     raw_payload = item.raw_payload or {}
+    metadata = item.metadata_payload
+    review = raw_payload.get("ai_review")
+    if isinstance(review, dict) and item.status not in {"organized", "organize_skipped"}:
+        metadata = review.get("metadata") or metadata
     return DownloadTaskItemResponse(
         id=item.id,
         torrent_record_id=item.torrent_record_id,
@@ -9342,7 +9708,7 @@ def _download_task_item_response(item: TorrentRecordItem) -> DownloadTaskItemRes
         playlist_track_id=item.playlist_track_id,
         status=item.status,
         last_error=item.last_error,
-        metadata_payload=_public_download_item_metadata_payload(item.metadata_payload),
+        metadata_payload=_public_download_item_metadata_payload(metadata),
         created_at=item.created_at,
         updated_at=item.updated_at,
     )
@@ -11956,8 +12322,9 @@ async def _poll_download_tasks_once(state: AppState) -> None:
                     await _sync_playlist_tracks_for_download_task(state, resolved)
         if status is None:
             if has_real_hash:
-                deleted = await state.repository.update_download_task(
+                deleted = await state.repository.update_download_task_if_status(
                     task.id,
+                    ("queued", "submitted", "downloading"),
                     status="deleted",
                     last_error="qBittorrent 中未找到该任务，可能已被删除。",
                 )
@@ -11969,28 +12336,53 @@ async def _poll_download_tasks_once(state: AppState) -> None:
             "save_path": str(status.save_path) if status.save_path is not None else None,
         }
         if status.state == DownloadState.COMPLETED:
-            task_payload = dict(task.payload or {})
-            task_payload["auto_organize_mode"] = scraping_config.auto_organize
-            changes.update(
-                {
-                    "status": "completed",
-                    "completed_at": datetime.now(UTC),
-                    "payload": task_payload,
-                }
+            updated = await state.repository.mark_torrent_completed(
+                torrent_hash=status.torrent_hash,
+                save_path=status.save_path,
+                auto_organize=scraping_config.auto_organize,
+                ai_torrent=scraping_config.enabled and scraping_config.ai_enabled,
             )
-        else:
-            changes["status"] = "downloading"
-            if task.download_started_at is None:
-                changes["download_started_at"] = datetime.now(UTC)
-        updated = await state.repository.update_download_task(task.id, **changes)
-        if updated is not None:
             await _sync_playlist_tracks_for_download_task(state, updated)
+            if (
+                updated.status == "completed" and _record_uses_torrent_ai(
+                    updated, scraping_config.enabled and scraping_config.ai_enabled,
+                )
+            ):
+                await _schedule_download_refresh_library(state, updated)
+            continue
+        changes["status"] = "downloading"
+        if task.download_started_at is None:
+            changes["download_started_at"] = datetime.now(UTC)
+        downloading = await state.repository.update_download_task_if_status(
+            task.id, ("queued", "submitted", "downloading"), **changes,
+        )
+        if downloading is not None:
+            await _sync_playlist_tracks_for_download_task(state, downloading)
 
 
 async def _schedule_download_refresh_library(
     state: AppState,
     task: TorrentRecord,
 ) -> None:
+    if await _uses_torrent_ai(state, task):
+        try:
+            frozen = await _freeze_completed_torrent_files(state, task)
+        except ScrapingSourceDirectoryNotFound as exc:
+            latest = await state.repository.get_download_task(task.id)
+            if latest is not None and "ai_torrent_files" in (latest.payload or {}):
+                return
+            failed = await state.repository.update_download_task_if_status(
+                task.id, (task.status,), status="source_directory_not_found",
+                last_error=str(exc),
+            )
+            if failed is not None:
+                await _sync_playlist_tracks_for_download_task(state, failed)
+            return
+        if frozen is not None and frozen.status in {"completed", "refreshing_library"}:
+            if task.status != frozen.status:
+                await _sync_playlist_tracks_for_download_task(state, frozen)
+            await _schedule_ai_torrent(state, frozen)
+        return
     refresh_task = task
     if task.status != "refreshing_library":
         updated = await state.repository.update_download_task(
@@ -12070,7 +12462,9 @@ async def _schedule_download_refresh_library(
     )
 
 
-def _match_status_by_name(statuses: tuple[object, ...], task: TorrentRecord) -> object | None:
+def _match_status_by_name(
+    statuses: tuple[DownloadStatus, ...], task: TorrentRecord,
+) -> DownloadStatus | None:
     name = _normalize_match_text(task.name)
     for status in statuses:
         status_name = _normalize_match_text(getattr(status, "name", ""))
@@ -12433,16 +12827,136 @@ async def _organize_manual_source_file(
     return summary
 
 
+def _download_organize_status(result: ScrapingFileResult) -> str:
+    return {"success": "organized", "skipped": "organize_skipped"}.get(
+        result.status, "organize_failed"
+    )
+
+
+async def _retry_reviewed_media(
+    state: AppState, task_id: int, torrent_hash: str, paths: dict[int, Path],
+) -> ScrapingSummary:
+    record = await state.repository.get_download_task(task_id)
+    if record is None or record.torrent_hash != torrent_hash:
+        return ScrapingSummary()
+    generation = _download_task_generation(record)
+
+    async def organize() -> ScrapingSummary:
+        task = await state.repository.get_download_task(task_id)
+        if task is None or _download_task_generation(task) != generation:
+            return ScrapingSummary()
+        snapshot = (task.payload or {}).get("ai_torrent_files") or {}
+        attempted = failed = succeeded = 0
+        try:
+            items = await state.repository.list_download_task_items(task_id)
+            selected = {
+                item.id: item for item in items if item.id in paths and str(item.id) in snapshot
+                and Path(snapshot[str(item.id)]) == paths[item.id]
+                and item.status not in {"organized", "organize_skipped"}
+            }
+            missing = {key for key, item in selected.items()
+                       if not (item.raw_payload or {}).get("ai_review")}
+            config = scraping_config_from_payload(await state.repository.get_system_settings())
+            if missing and config.ai_enabled:
+                files = {
+                    item.id: (Path(snapshot[str(item.id)]), item.file_path)
+                    for item in items if str(item.id) in snapshot
+                }
+                try:
+                    reviews = await state.scraper.review_torrent(files, config, review_ids=missing)
+                except TorrentAiReviewError as exc:
+                    reviews = dict.fromkeys(missing, str(exc))
+                changes = {
+                    key: result if isinstance(result, str)
+                    else _STORED_SCRAPE_REVIEW.dump_python(result, mode="json")
+                    for key, result in reviews.items() if key in missing
+                }
+                if not await state.repository.save_torrent_reviews(
+                    task, changes, operation_type=config.mode, media_retry=True,
+                ):
+                    return ScrapingSummary()
+                for key in missing:
+                    if isinstance(changes[key], str):
+                        selected.pop(key)
+                        attempted += 1
+                        failed += 1
+                    else:
+                        selected[key].raw_payload = {
+                            **(selected[key].raw_payload or {}), "ai_review": changes[key]
+                        }
+            for item_id, item in selected.items():
+                attempted += 1
+                result = await _organize_reviewed_download_item(state, task, item, paths[item_id])
+                if result is None or result.status == "organize_failed":
+                    failed += 1
+                elif result.status == "organized":
+                    succeeded += 1
+        finally:
+            latest = await state.repository.get_download_task(task_id) if attempted else None
+            if latest is not None and _download_task_generation(latest) == generation:
+                if succeeded and latest.status not in {"completed", "refreshing_library"}:
+                    await _refresh_music_library_after_change(state, f"种子整理重试：{latest.name}")
+                await _sync_playlist_tracks_for_download_task(state, latest)
+        return ScrapingSummary(source_files=attempted, failed_files=failed)
+
+    resources = {f"download-item:{item_id}" for item_id in paths}
+    resources.update(_scraping_file_resource_key(path) for path in paths.values())
+    resources.add(f"download-finalize:{task_id}")
+    return await state.task_manager.run_exclusive(
+        task_type="FILE_ORGANIZE", resource_keys=sorted(resources), runner=organize,
+        payload={"mode": "media_retry", "download_task_id": task_id, "files": len(paths)},
+    )
+
+
+async def _organize_reviewed_download_item(
+    state: AppState, record: TorrentRecord, item: TorrentRecordItem, path: Path,
+) -> TorrentRecordItem | None:
+    generation = _download_task_generation(record)
+    try:
+        saved = (item.raw_payload or {}).get("ai_review")
+        review = _STORED_SCRAPE_REVIEW.validate_python(saved) if saved is not None else None
+        result = await _organize_download_task_item(
+            state, record.id, item.id, path, record.name, review=review,
+            expected_generation=generation,
+        )
+    except Exception as exc:
+        message = str(exc) or type(exc).__name__
+        latest = await state.repository.get_download_task_item(item.id)
+        task = await state.repository.get_download_task(record.id)
+        if (
+            task is None or _download_task_generation(task) != generation
+            or latest is None or latest.torrent_record_id != record.id
+        ):
+            return None
+        if latest.status in {"organized", "organize_skipped"}:
+            state.add_log("metadata", f"{item.file_name} 已整理：{message}", "WARNING")
+            return latest
+        result = await state.repository.update_download_task_item(
+            item.id, status="organize_failed", last_error=message,
+        )
+    if result is not None and result.status == "organize_failed":
+        config = scraping_config_from_payload(await state.repository.get_system_settings())
+        await state.repository.record_torrent_organization_failures(record, [result], config.mode)
+    return result
+
+
 async def _organize_download_task_item(
     state: AppState,
     task_id: int,
     item_id: int,
     source_file: Path,
     task_name: str,
+    *,
+    review: ScrapeReview | None = None,
+    expected_generation: str | None = None,
 ) -> TorrentRecordItem | None:
     task = await state.repository.get_download_task(task_id)
     item = await state.repository.get_download_task_item(item_id)
-    if task is None or item is None:
+    if task is None or item is None or item.torrent_record_id != task_id:
+        return None
+    if expected_generation is not None and _download_task_generation(task) != expected_generation:
+        return None
+    if review is not None and item.status in {"organized", "organize_skipped"}:
         return item
     await state.repository.update_download_task_item(
         item_id,
@@ -12474,6 +12988,7 @@ async def _organize_download_task_item(
     async def record_file_result(result: ScrapingFileResult) -> None:
         await state.repository.record_scraping_result(
             torrent_hash=task.torrent_hash,
+            reviewed_item_id=item_id if expected_generation is not None else None,
             source_path=result.source_path,
             library_path=result.library_path,
             operation_type=result.operation_type,
@@ -12504,6 +13019,7 @@ async def _organize_download_task_item(
             library_tracks=library_tracks,
             media_history=media_history,
             cached_metadata=cached_metadata,
+            reviewed_metadata={source_file: review} if review is not None else None,
             on_file_result=record_file_result,
             album_identity_lease_acquirer=album_identity_acquirer,
         )
@@ -12514,14 +13030,19 @@ async def _organize_download_task_item(
             f"item_id={item_id}, file={source_file}, error={exc}",
             "ERROR",
         )
+        latest = await state.repository.get_download_task_item(item_id)
+        if review is not None and latest and latest.status in {"organized", "organize_skipped"}:
+            return latest
         return await state.repository.update_download_task_item(
             item_id,
             status="organize_failed",
             last_error=str(exc) or exc.__class__.__name__,
         )
     summary, _ = await _migrate_scraped_artist_directories(
-        state, summary, changed_artist_ids, refresh=True,
+        state, summary, changed_artist_ids, refresh=review is None,
     )
+    if review is not None:
+        _suppress_directory_monitor_results(state, summary)
     result = summary.results[0] if summary.results else None
     if result is None:
         return await state.repository.update_download_task_item(
@@ -12529,11 +13050,7 @@ async def _organize_download_task_item(
             status="organize_failed",
             last_error="No scraping result was produced.",
         )
-    status = {
-        "success": "organized",
-        "skipped": "organize_skipped",
-        "failed": "organize_failed",
-    }.get(result.status, "organize_failed")
+    status = _download_organize_status(result)
     metadata_payload = (
         _track_metadata_payload(result.metadata)
         if result.status in {"success", "skipped"}
@@ -12606,6 +13123,8 @@ async def _finish_download_with_skipped_library_refresh_if_disabled(
         "library",
         f"Library refresh skipped for {task.name}: media server is disabled.",
     )
+    if skipped is not None and "ai_torrent_files" in (skipped.payload or {}):
+        await _sync_playlist_tracks_for_download_task(state, skipped)
     await _send_event_notifications(state, "library", skipped or task, notification)
     return True
 
@@ -12626,6 +13145,9 @@ async def _finalize_download_refresh_if_ready(state: AppState, task_id: int) -> 
     ):
         return
     task_generation = _download_task_generation(task)
+    resources = [f"download-finalize:{task_id}"]
+    if "ai_torrent_files" in payload:
+        resources.extend(f"download-item:{item.id}" for item in items)
     await state.task_manager.enqueue(
         TaskCreate(
             task_type="DOWNLOAD_FINALIZE_LIBRARY",
@@ -12633,7 +13155,7 @@ async def _finalize_download_refresh_if_ready(state: AppState, task_id: int) -> 
                 "torrent_record_id": task_id,
                 "torrent_record_generation": task_generation,
             },
-            resource_keys=[f"download-finalize:{task_id}"],
+            resource_keys=resources,
             priority=DOWNLOAD_REFRESH_TASK_PRIORITY,
             max_attempts=3,
             idempotency_key=f"download-finalize-library:{task_id}:{task_generation}",
@@ -12664,7 +13186,17 @@ async def _finalize_download_refresh_if_ready_direct(
         return
     if any(item.status not in DOWNLOAD_ITEM_ORGANIZE_TERMINAL_STATUSES for item in items):
         return
-    statuses = {"organized": "success", "organize_failed": "failed", "organize_skipped": "skipped"}
+    if "ai_torrent_files" in payload:
+        failures = [
+            item for item in items if item.status in {"ai_review_failed", "organize_failed"}
+        ]
+        if failures:
+            config = scraping_config_from_payload(await state.repository.get_system_settings())
+            await state.repository.record_torrent_organization_failures(task, failures, config.mode)
+    statuses = {
+        "organized": "success", "organize_failed": "failed",
+        "organize_skipped": "skipped", "ai_review_failed": "failed",
+    }
     notification = _download_library_notification_summary(
         (
             statuses[item.status],
@@ -12736,6 +13268,153 @@ async def _finalize_download_refresh_if_ready_direct(
     state._background_tasks.add(_fire_sync)
     _fire_sync.add_done_callback(state._background_tasks.discard)
     await _send_event_notifications(state, "library", refreshed or task, notification)
+
+
+def _torrent_relative_audio_path(path: Path) -> Path | None:
+    relative = Path(str(path).replace("\\", "/"))
+    if PureWindowsPath(relative.as_posix()).anchor or ".." in relative.parts:
+        return None
+    return relative if _is_audio_file(relative) else None
+
+
+def _torrent_local_save_root(
+    save_path: Path | None, downloader: DownloaderConfig | None,
+) -> Path | None:
+    if downloader is not None and downloader.local_path.strip():
+        if save_path is not None:
+            mapped = _map_downloader_path(
+                save_path, downloader.download_path, downloader.local_path,
+            )
+            if mapped is not None:
+                return mapped.expanduser().resolve()
+        return Path(downloader.local_path).expanduser().resolve()
+    return save_path.resolve() if save_path is not None and save_path.is_absolute() else None
+
+
+def _torrent_manifest_matches(
+    files: dict[str, TorrentFile], items: list[TorrentRecordItem],
+) -> dict[str, TorrentRecordItem]:
+    by_path = {item.file_path.replace("\\", "/"): item for item in items}
+    by_subpath: dict[str, list[TorrentRecordItem]] = {}
+    for path, item in by_path.items():
+        if "/" in path:
+            by_subpath.setdefault(path.split("/", 1)[1], []).append(item)
+    matched = {path: by_path[path] for path in files if path in by_path}
+    matched_ids = {item.id for item in matched.values()}
+    alternatives = {}
+    for path in files.keys() - matched.keys():
+        subpath = path.partition("/")[2]
+        candidates = list(by_subpath.get(path, ()))
+        if subpath:
+            candidates.extend(by_subpath.get(subpath, ()))
+            if subpath in by_path:
+                candidates.append(by_path[subpath])
+        available = [item for item in candidates if item.id not in matched_ids]
+        if len(available) == 1:
+            alternatives[path] = available[0]
+    counts = Counter(item.id for item in alternatives.values())
+    matched.update((path, item) for path, item in alternatives.items() if counts[item.id] == 1)
+    return matched
+
+
+def _completed_torrent_file_rows(
+    task: TorrentRecord, status: DownloadStatus, downloader: DownloaderConfig | None,
+    downloaded: dict[str, TorrentFile], matched: dict[str, TorrentRecordItem],
+    *, directory_mode: bool,
+) -> list[dict[str, Any]] | None:
+    save_path = status.save_path or (Path(task.save_path) if task.save_path else None)
+    root = _torrent_local_save_root(save_path, downloader)
+    rows: list[dict[str, Any]] = []
+    has_source = False
+    for path, file in downloaded.items():
+        item = matched.get(path)
+        source = None
+        if root is not None:
+            source = (root / path).resolve()
+            if not source.is_relative_to(root):
+                raise ScrapingSourceDirectoryNotFound(f"种子音轨位于映射目录之外：{path}")
+        if item is not None:
+            captured = (item.raw_payload or {}).get("captured_source_file")
+            if captured and (source is None or not source.is_file()):
+                source = Path(captured).resolve()
+        if source is None:
+            if directory_mode:
+                return None
+            raise ScrapingSourceDirectoryNotFound(
+                _scraping_source_directory_not_found_message(task, status, downloader)
+            )
+        ready = source.is_file() or (
+            item is not None and item.status in DOWNLOAD_ITEM_ORGANIZE_TERMINAL_STATUSES
+        )
+        if directory_mode and not ready:
+            return None
+        has_source |= ready
+        rows.append({
+            "item_id": item.id if item is not None else None,
+            "file_path": path, "file_name": source.name,
+            "parsed_title": _title_from_audio_filename(source.name),
+            "size": file.size, "source_file": str(source),
+        })
+    if not rows:
+        raise ScrapingSourceDirectoryNotFound("下载器的种子清单中没有已完整下载的音轨。")
+    if not has_source:
+        raise ScrapingSourceDirectoryNotFound(
+            _scraping_source_directory_not_found_message(task, status, downloader)
+        )
+    return rows
+
+
+async def _freeze_completed_torrent_files(
+    state: AppState, task: TorrentRecord,
+) -> TorrentRecord | None:
+    if isinstance((task.payload or {}).get("ai_torrent_files"), dict):
+        return task
+    if state.downloader is None:
+        await state.reload_downloader()
+    if state.downloader is None or _is_pending_hash(task.torrent_hash):
+        return None
+    try:
+        status = await state.downloader.get_status(task.torrent_hash or "")
+        if status.state != DownloadState.COMPLETED:
+            return None
+        files = await state.downloader.list_files(task.torrent_hash or "")
+    except Exception as exc:  # noqa: BLE001
+        state.add_log("download", f"读取已完成种子的文件清单失败：{task.name}，{exc}", "WARNING")
+        return None
+    if not files:
+        return None
+    downloaded = {
+        path.as_posix(): file for file in files
+        if file.wanted and (path := _torrent_relative_audio_path(file.path)) is not None
+    }
+    items = await state.repository.list_download_task_items(task.id)
+    matched = _torrent_manifest_matches(downloaded, items)
+    downloader = await state.repository.default_downloader()
+    mode = (task.payload or {}).get("auto_organize_mode")
+    if mode is None:
+        config = scraping_config_from_payload(await state.repository.get_system_settings())
+        mode = config.auto_organize
+    if mode == "directory" and len(matched) != len(downloaded):
+        missing = [{
+            "file_path": path, "file_name": file.path.name,
+            "parsed_title": _title_from_audio_filename(file.path.name),
+            "raw_payload": {"size": file.size},
+        } for path, file in downloaded.items() if path not in matched]
+        registered = await state.repository.replace_download_task_items(
+            task.id, missing, preserve_existing=True,
+        )
+        matched.update(
+            (item.file_path, item) for item in registered if item.file_path in downloaded
+        )
+    if any(file.progress < 1 and file.size != 0 for file in downloaded.values()):
+        return None
+    rows = await asyncio.to_thread(
+        _completed_torrent_file_rows, task, status, downloader, downloaded, matched,
+        directory_mode=mode == "directory",
+    )
+    if rows is None:
+        return None
+    return await state.repository.freeze_torrent_audio_files(task.id, rows)
 
 
 async def _scraping_source_files_for_task(

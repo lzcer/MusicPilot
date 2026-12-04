@@ -17,6 +17,7 @@ export function createDownloadsActions(state: WorkspaceState, actions: Workspace
     selectedSiteIds,
     downloads,
     downloadsLoading,
+    retryingDownloadIds,
     downloadsLoadFailed,
     downloadableTaskIds,
     selectedDownloadIds,
@@ -107,6 +108,23 @@ export function createDownloadsActions(state: WorkspaceState, actions: Workspace
     downloadDeleteDialog.value = true
   }
 
+  async function retryDownloadProcessing(task: DownloadTask) {
+    if (typeof task.id !== 'number' || retryingDownloadIds.value.has(task.id)) return
+    retryingDownloadIds.value.add(task.id)
+    try {
+      const updated = await api<DownloadTask>(`/api/downloads/${task.id}/retry-processing`, {
+        method: 'POST'
+      })
+      downloads.value = downloads.value.map((row) => row.id === updated.id ? updated : row)
+      actions.notify('已提交种子 AI 刮削重试')
+    } catch (error) {
+      actions.notify(error instanceof Error ? error.message : '提交种子 AI 刮削重试失败', 'error')
+    } finally {
+      retryingDownloadIds.value.delete(task.id)
+      await loadDownloads(true).catch(() => undefined)
+    }
+  }
+
   function deleteSelectedDownloads() {
     const ids = [...selectedDownloadIds.value]
     if (!ids.length) return
@@ -145,6 +163,7 @@ export function createDownloadsActions(state: WorkspaceState, actions: Workspace
     loadDownloads,
     syncSelectedDownloadIds,
     viewDownloadItems,
+    retryDownloadProcessing,
     deleteDownloadTask,
     deleteSelectedDownloads,
     confirmDeleteDownloads

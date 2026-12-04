@@ -244,6 +244,7 @@ export function createWorkspaceState(actions: WorkspaceActions) {
 
   const downloads = ref<DownloadTask[]>([])
   const downloadsLoading = ref(false)
+  const retryingDownloadIds = ref(new Set<number>())
   const downloadsLoadFailed = ref(false)
 
   const downloadTaskItems = ref<DownloadTaskItem[]>([])
@@ -1147,7 +1148,9 @@ export function createWorkspaceState(actions: WorkspaceActions) {
           (item) =>
             item.state !== 'library_refreshed' &&
             item.state !== 'library_refresh_skipped' &&
-            !(item.state === 'completed' && item.auto_organize_mode === 'directory')
+            (item.state !== 'completed' ||
+              item.auto_organize_mode !== 'directory' ||
+              item.ai_torrent_pending)
         )
       : downloads.value
   )
@@ -1344,6 +1347,7 @@ export function createWorkspaceState(actions: WorkspaceActions) {
     metadataSearchGeneration,
     downloads,
     downloadsLoading,
+    retryingDownloadIds,
     downloadsLoadFailed,
     downloadTaskItems,
     selectedDownloadTask,

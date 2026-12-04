@@ -14,6 +14,7 @@ T = TypeVar("T")
 SCRAPE_WORKER_TASK_TYPES = frozenset(
     {
         "DOWNLOAD_ITEM_SCRAPE",
+        "DOWNLOAD_TORRENT_SCRAPE",
         "MANUAL_FILE_SCRAPE",
         "MANUAL_SCRAPE",
     }

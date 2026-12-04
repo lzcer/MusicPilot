@@ -37,6 +37,7 @@ class SearchResult:
     published_at: str | None = None
     promotion: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+    playlist_target_path: str | None = None
 
     @property
     def identity_key(self) -> tuple[str, str]:

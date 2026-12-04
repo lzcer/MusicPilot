@@ -14,6 +14,8 @@ const {
   downloadCreationTypeText,
   loadDownloads,
   viewDownloadItems,
+  retryDownloadProcessing,
+  retryingDownloadIds,
   deleteDownloadTask,
   deleteSelectedDownloads,
   progressPercent,
@@ -155,7 +157,18 @@ const {
             <td class="download-path-cell path-cell" :title="row.save_path || '-'">
               {{ row.save_path || '-' }}
             </td>
-            <td class="download-actions-cell table-actions">
+            <td class="download-actions-cell table-actions" :class="{ 'retry-actions': row.can_retry_processing }">
+              <v-btn
+                v-if="row.can_retry_processing && typeof row.id === 'number'"
+                icon="mdi-refresh"
+                color="primary"
+                variant="text"
+                size="small"
+                title="重试种子 AI 刮削"
+                :aria-label="`重试种子 AI 刮削 ${row.name}`"
+                :loading="retryingDownloadIds.has(row.id)"
+                @click="retryDownloadProcessing(row)"
+              />
               <v-btn
                 icon="mdi-format-list-bulleted"
                 color="primary"
@@ -308,6 +321,9 @@ const {
 }
 .download-table th.download-actions-cell {
   background: var(--mp-surface-soft);
+}
+.download-table .retry-actions {
+  min-width: 132px;
 }
 .download-empty {
   display: flex;

@@ -30,6 +30,7 @@ class TorrentFile:
     path: Path
     size: int = 0
     progress: float = 0.0
+    wanted: bool = True
 
 
 class Downloader(Protocol):

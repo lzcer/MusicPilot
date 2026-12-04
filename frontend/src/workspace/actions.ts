@@ -124,6 +124,7 @@ export interface WorkspaceActions {
   loadDownloads(silent?: boolean): Promise<void>
   syncSelectedDownloadIds(): void
   viewDownloadItems(task: DownloadTask): Promise<void>
+  retryDownloadProcessing(task: DownloadTask): Promise<void>
   deleteDownloadTask(task: DownloadTask): void
   deleteSelectedDownloads(): void
   confirmDeleteDownloads(mode: DownloadDeleteMode): Promise<void>

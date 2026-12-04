@@ -8,7 +8,8 @@ import shutil
 import tempfile
 import unicodedata
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, replace
+from dataclasses import field as dataclass_field
 from pathlib import Path
 from typing import Literal, cast
 from weakref import WeakValueDictionary
@@ -19,9 +20,12 @@ from musicpilot.core.artist import ArtistService, split_artist_credit
 from musicpilot.core.metadata import MetadataCascade
 from musicpilot.core.scrape_review import (
     AiSettings,
+    ReviewBatch,
     ReviewFile,
     ScrapeReview,
     TagField,
+    TorrentAiReviewError,
+    TorrentReviewFile,
     required_tag_fields,
 )
 from musicpilot.core.track_variants import (
@@ -175,7 +179,7 @@ class ScrapingConfig:
     classify_by: ClassifyBy = "artist"
     duplicate_handling: DuplicateHandling = "ignore"
     track_version_control: bool = False
-    ai_settings: AiSettings | None = field(default=None, repr=False)
+    ai_settings: AiSettings | None = dataclass_field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "required_metadata", required_tag_fields(self.required_metadata))
@@ -331,7 +335,61 @@ class LocalMusicScraper:
         self.tag_writer = tag_writer
         self.artist_service = artist_service
         self.reviewer_for: Callable[[AiSettings], ReviewFile] | None = None
+        self.batch_reviewer_for: Callable[[AiSettings], ReviewBatch] | None = None
         self._album_cover_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+
+    async def review_torrent(
+        self, files: dict[int, tuple[Path, str]], config: ScrapingConfig,
+        *, review_ids: set[int] | None = None,
+    ) -> dict[int, ScrapeReview | str]:
+        if not files:
+            return {}
+        if self.batch_reviewer_for is None or config.ai_settings is None:
+            raise TorrentAiReviewError("AI 刮削服务尚未配置")
+        tracks = await asyncio.to_thread(_read_torrent_review_files, files)
+        context = {
+            "track_version_control": config.track_version_control,
+            "max_scrape_attempt": config.max_scrape_attempt,
+            "review_file_ids": sorted(tracks if review_ids is None else review_ids),
+        }
+        try:
+            reviews = await self.batch_reviewer_for(config.ai_settings)(
+                tracks, context, config.scrape_when_missing, config.required_metadata,
+            )
+        except Exception as exc:
+            raise TorrentAiReviewError(str(exc) or type(exc).__name__) from exc
+        results: dict[int, ScrapeReview | str] = {}
+        for key, track in tracks.items():
+            if review_ids is not None and key not in review_ids:
+                continue
+            review = reviews.get(key)
+            if track.tags is None:
+                results[key] = track.read_error or "无法读取音轨标签"
+            elif isinstance(review, ScrapeReview):
+                try:
+                    await self._validate_ai_review(files[key][0], review, config)
+                    missing = _missing_metadata_fields(review.metadata, config.required_metadata)
+                    if missing:
+                        raise ValueError(f"AI 刮削未补齐必填标签：{', '.join(missing)}")
+                    results[key] = review
+                except Exception as exc:
+                    results[key] = str(exc) or type(exc).__name__
+            else:
+                results[key] = review or f"AI 刮削遗漏明细 {key}"
+        return results
+
+    async def _validate_ai_review(
+        self, source_file: Path, review: ScrapeReview, config: ScrapingConfig,
+    ) -> None:
+        if config.track_version_control and review.query and review.candidate:
+            score = await _candidate_match_score(
+                review.query, review.candidate, artist_service=self.artist_service,
+                reference_file=source_file,
+            )
+            if not score.variants_match or not score.collaboration_matches:
+                raise ValueError("AI 候选与文件的歌曲版本或合作歌手不一致")
+        if not review.metadata.title.strip():
+            raise ValueError("AI 刮削未能确认歌名")
 
     async def process_download(
         self,
@@ -344,6 +402,7 @@ class LocalMusicScraper:
         media_history: tuple[LibraryTrackSnapshot, ...] = (),
         cached_metadata: dict[Path, tuple[TrackMetadata, ...]] | None = None,
         forced_metadata: dict[Path, TrackMetadata] | None = None,
+        reviewed_metadata: dict[Path, ScrapeReview] | None = None,
         contextual_metadata: dict[Path, ContextualMetadata] | None = None,
         on_file_result: Callable[[ScrapingFileResult], Awaitable[None]] | None = None,
         library_snapshot_loader: LibrarySnapshotLoader | None = None,
@@ -390,7 +449,10 @@ class LocalMusicScraper:
 
         candidate_cache = dict(cached_metadata or {})
         lookup_completed_paths = set(metadata_lookup_completed_files or set())
-        if preload_metadata and not config.ai_enabled:
+        saved_reviews = None if reviewed_metadata is None else {
+            path.expanduser().resolve(): review for path, review in reviewed_metadata.items()
+        }
+        if preload_metadata and not config.ai_enabled and saved_reviews is None:
             lookup_completed_paths.update(
                 await self._preload_metadata_candidates(
                     audio_files,
@@ -409,6 +471,13 @@ class LocalMusicScraper:
                     source_file: Path = source_file,
                     album_leases: list[AlbumIdentityLease] = album_leases,
                 ) -> ScrapingFileOutcome:
+                    saved_review = None
+                    manual_metadata = (forced_metadata or {}).get(source_file)
+                    if saved_reviews is not None:
+                        saved_review = saved_reviews.get(source_file)
+                        if saved_review is None:
+                            raise ValueError("未找到该文件已保存的 AI 刮削结果")
+                        manual_metadata = None
                     return await self._process_file(
                         source_file,
                         config,
@@ -416,7 +485,8 @@ class LocalMusicScraper:
                         media_history,
                         dir_inferred=dir_inferred,
                         cached_candidates=candidate_cache.get(source_file, ()),
-                        forced_metadata=(forced_metadata or {}).get(source_file),
+                        forced_metadata=manual_metadata,
+                        review=saved_review,
                         contextual_metadata=(contextual_metadata or {}).get(source_file),
                         library_snapshot_loader=library_snapshot_loader,
                         transfer_runner=transfer_runner,
@@ -798,12 +868,13 @@ class LocalMusicScraper:
         album_identity_lease_acquirer: AlbumIdentityLeaseAcquirer | None = None,
         album_lease_holder: list[AlbumIdentityLease] | None = None,
         metadata_lookup_completed: bool = False,
+        review: ScrapeReview | None = None,
     ) -> ScrapingFileOutcome:
         working_file = source_file
         mapped_files = 0
         updated_files = 0
         moved_files = 0
-        use_ai = config.ai_enabled and forced_metadata is None
+        use_ai = review is not None or (config.ai_enabled and forced_metadata is None)
         source_metadata = await asyncio.to_thread(
             read_track_metadata, source_file, fallback_title=False
         )
@@ -829,7 +900,6 @@ class LocalMusicScraper:
         tag_writer = self.tag_writer
         metadata_gain: tuple[RequiredMetadata, ...] = ()
         should_write_tags = forced_metadata is not None
-        review: ScrapeReview | None = None
 
         def build_operation_reason(
             *,
@@ -937,29 +1007,24 @@ class LocalMusicScraper:
                     0,
                 )
         elif use_ai:
-            if self.reviewer_for is None or config.ai_settings is None:
-                raise ValueError("AI 刮削服务尚未配置")
-            context = {
-                "filename": source_file.name,
-                "folders": [parent.name for parent in list(source_file.parents)[:3] if parent.name],
-                "inferred_from_path": asdict(raw_dir_meta) if raw_dir_meta else None,
-                "album_context": asdict(contextual_metadata) if contextual_metadata else None,
-                "track_version_control": config.track_version_control,
-                "max_scrape_attempt": config.max_scrape_attempt,
-            }
-            review = await self.reviewer_for(config.ai_settings)(
-                source_metadata, context, config.scrape_when_missing, config.required_metadata
-            )
-            if config.track_version_control and review.query and review.candidate:
-                score = await _candidate_match_score(
-                    review.query, review.candidate, artist_service=self.artist_service,
-                    reference_file=source_file,
+            if review is None:
+                if self.reviewer_for is None or config.ai_settings is None:
+                    raise ValueError("AI 刮削服务尚未配置")
+                context = {
+                    "filename": source_file.name,
+                    "folders": [
+                        parent.name for parent in list(source_file.parents)[:3] if parent.name
+                    ],
+                    "inferred_from_path": asdict(raw_dir_meta) if raw_dir_meta else None,
+                    "album_context": asdict(contextual_metadata) if contextual_metadata else None,
+                    "track_version_control": config.track_version_control,
+                    "max_scrape_attempt": config.max_scrape_attempt,
+                }
+                review = await self.reviewer_for(config.ai_settings)(
+                    source_metadata, context, config.scrape_when_missing, config.required_metadata
                 )
-                if not score.variants_match or not score.collaboration_matches:
-                    raise ValueError("AI 候选与文件的歌曲版本或合作歌手不一致")
+                await self._validate_ai_review(source_file, review, config)
             metadata = review.metadata
-            if not metadata.title.strip():
-                raise ValueError("AI 刮削未能确认歌名")
             match_metadata = duplicate_source_metadata = metadata
             candidate_count = review.candidate_count
             candidate_stage = "ai_review"
@@ -2032,6 +2097,26 @@ def scraping_config_from_payload(payload: dict[str, object]) -> ScrapingConfig:
     )
 
 
+def _read_torrent_review_files(files: dict[int, tuple[Path, str]]) -> dict[int, TorrentReviewFile]:
+    tracks: dict[int, TorrentReviewFile] = {}
+    file_ids: dict[Path, int] = {}
+    for key, (path, relative_path) in files.items():
+        try:
+            resolved = path.expanduser().resolve()
+            if resolved in file_ids:
+                previous = file_ids[resolved]
+                error = "多个种子明细关联了同一音频文件"
+                tracks[previous] = TorrentReviewFile(files[previous][1], None, error)
+                tracks[key] = TorrentReviewFile(relative_path, None, error)
+                continue
+            file_ids[resolved] = key
+            tags = read_track_metadata(resolved, fallback_title=False)
+            tracks[key] = TorrentReviewFile(relative_path, tags)
+        except Exception as exc:
+            tracks[key] = TorrentReviewFile(relative_path, None, str(exc) or type(exc).__name__)
+    return tracks
+
+
 def read_track_metadata(path: Path, *, fallback_title: bool = True) -> TrackMetadata:
     from mutagen import File as MutagenFile
     from mutagen.id3 import ID3
@@ -2057,6 +2142,9 @@ def read_track_metadata(path: Path, *, fallback_title: bool = True) -> TrackMeta
             _first_tag(audio.tags.get("year"))
         )
         track_number = _parse_track_number(_first_tag(audio.tags.get("tracknumber")))
+        disc_number = _first_tag(audio.tags.get("discnumber"))
+        if disc_number:
+            extra["disc_number"] = disc_number
         lyrics = _first_tag(audio.tags.get("lyrics"))
         musicbrainz_album_id = _first_tag(audio.tags.get("musicbrainz_albumid"))
         if musicbrainz_album_id:
@@ -2070,14 +2158,18 @@ def read_track_metadata(path: Path, *, fallback_title: bool = True) -> TrackMeta
             if isinstance(raw_tags, ID3) and (
                 not fallback_title or isinstance(getattr(audio, "tags", None), ID3)
             ):
-                title = _first_frame_text(raw_tags.getall("TIT2")) or title
+                frames: Callable[[str], list[object]] = raw_tags.getall
+                title = _first_frame_text(frames("TIT2")) or title
                 credits = getattr(raw_tags.get("TPE1"), "text", ())
                 artist = ", ".join(str(credit) for credit in credits) or artist
-                album = _first_frame_text(raw_tags.getall("TALB")) or album
-                album_artist = _first_frame_text(raw_tags.getall("TPE2")) or album_artist
-                year = _parse_year(_first_frame_text(raw_tags.getall("TDRC"))) or year
-                raw_track_number = _first_frame_text(raw_tags.getall("TRCK"))
+                album = _first_frame_text(frames("TALB")) or album
+                album_artist = _first_frame_text(frames("TPE2")) or album_artist
+                year = _parse_year(_first_frame_text(frames("TDRC"))) or year
+                raw_track_number = _first_frame_text(frames("TRCK"))
                 track_number = _parse_track_number(raw_track_number) or track_number
+                raw_disc_number = _first_frame_text(frames("TPOS"))
+                if raw_disc_number:
+                    extra["disc_number"] = raw_disc_number
             if raw_tags is not None and not lyrics:
                 if hasattr(raw_tags, "getall"):
                     lyrics = _first_frame_text(raw_tags.getall("USLT"))

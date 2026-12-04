@@ -257,6 +257,7 @@ def _file_from_item(item: dict[str, object]) -> TorrentFile:
         path=Path(str(item.get("name", ""))),
         size=_optional_int(item.get("size")),
         progress=_optional_float(item.get("progress")),
+        wanted="priority" not in item or _optional_int(item["priority"]) != 0,
     )
 
 
