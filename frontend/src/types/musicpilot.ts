@@ -632,6 +632,7 @@ export type SystemSettings = {
     ai_enabled: boolean
     exclude_keywords: string
     minimum_seeders: number
+    auto_select_max_size_mb: number
     metadata_concurrency: number
   }
 }

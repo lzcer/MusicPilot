@@ -775,6 +775,15 @@ async function retrySettings() {
                 persistent-hint
               />
               <v-text-field
+                v-model.number="systemForm.search.auto_select_max_size_mb"
+                label="自动选种大小上限（MB）"
+                type="number"
+                min="0"
+                step="1"
+                hint="自动选种时跳过超过上限的种子。0 表示不限制。"
+                persistent-hint
+              />
+              <v-text-field
                 v-model.number="systemForm.search.metadata_concurrency"
                 label="元数据搜索并发数"
                 type="number"

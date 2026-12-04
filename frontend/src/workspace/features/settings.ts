@@ -736,6 +736,12 @@ export function createSettingsActions(state: WorkspaceState, actions: WorkspaceA
         Number.MAX_SAFE_INTEGER,
         1
       )
+      systemForm.value.search.auto_select_max_size_mb = actions.clampInteger(
+        systemForm.value.search.auto_select_max_size_mb,
+        0,
+        Number.MAX_SAFE_INTEGER,
+        0
+      )
       systemForm.value.scraping.directory_monitor_poll_interval_seconds = actions.clampInteger(
         systemForm.value.scraping.directory_monitor_poll_interval_seconds,
         30,

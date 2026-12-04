@@ -6070,9 +6070,11 @@ async def _execute_playlist_download(
         last_error: str | None = None
         candidate_count = 0
         seen: set[tuple[str, str]] = set()
+        settings = await state.repository.get_system_settings()
+        max_size_bytes = int(settings["search"]["auto_select_max_size_mb"]) * 1024**2
         for media in await _playlist_media_candidates(state, track):
             async for site_name, results in _iter_metadata_download_results_by_site(
-                state, media, track
+                state, media, track, max_size_bytes
             ):
                 candidates = [result for result in results if result.identity_key not in seen]
                 seen.update(result.identity_key for result in candidates)
@@ -6093,7 +6095,9 @@ async def _execute_playlist_download(
                         f"result={_search_result_log_text(result)}",
                     )
                     try:
-                        task = await _try_playlist_candidate_download(state, track, result, media)
+                        task = await _try_playlist_candidate_download(
+                            state, track, result, media, max_size_bytes
+                        )
                     except Exception as exc:  # noqa: BLE001
                         last_error = str(exc)
                         state.add_log(
@@ -6170,6 +6174,7 @@ async def _iter_metadata_download_results_by_site(
     state: AppState,
     media: MediaCandidateResponse,
     track: PlaylistTrack,
+    max_size_bytes: int,
 ) -> AsyncIterator[tuple[str, list[SearchResult]]]:
     keywords = _metadata_search_keywords(media)
     if not keywords:
@@ -6195,6 +6200,11 @@ async def _iter_metadata_download_results_by_site(
         deduped = _filter_by_minimum_seeders(
             _filter_by_exclude_keywords(_dedupe_results(results), exclude), minimum_seeders
         )
+        if max_size_bytes:
+            deduped = [
+                item for item in deduped
+                if item.size_bytes is None or item.size_bytes <= max_size_bytes
+            ]
         if agent:
             ranked = await agent.candidates(deduped, select=True)
             state.add_log(
@@ -6218,6 +6228,7 @@ async def _try_playlist_candidate_download(
     track: PlaylistTrack,
     result: SearchResult,
     media: MediaCandidateResponse,
+    max_size_bytes: int,
 ) -> TorrentRecord | None:
     resource = _search_result_response(result).model_dump()
     state.add_log(
@@ -6240,6 +6251,12 @@ async def _try_playlist_candidate_download(
     submitted = False
     try:
         torrent_data = await _download_playlist_candidate_torrent_file(state, resource)
+        if max_size_bytes:
+            files = _torrent_preview_files(torrent_data)
+            if not files or any(item.size_bytes is None or item.size_bytes < 0 for item in files):
+                raise ValueError("无法核实种子大小，已跳过该候选。")
+            if sum(item.size_bytes or 0 for item in files) > max_size_bytes:
+                raise ValueError("种子文件总大小超过自动选种上限。")
         state.add_log(
             "playlist",
             "Playlist candidate torrent downloaded: "

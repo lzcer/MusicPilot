@@ -865,6 +865,7 @@ class SearchSettings(BaseModel):
     ai_enabled: bool = False
     exclude_keywords: str = DEFAULT_SEARCH_EXCLUDE_KEYWORDS
     minimum_seeders: int = Field(default=1, ge=0)
+    auto_select_max_size_mb: int = Field(default=0, ge=0)
     metadata_concurrency: int = Field(default=3, ge=1, le=20)
 
 

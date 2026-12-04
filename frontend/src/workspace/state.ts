@@ -787,6 +787,7 @@ export function createWorkspaceState(actions: WorkspaceActions) {
       ai_enabled: false,
       exclude_keywords: '整轨|整軌|WAV|wav',
       minimum_seeders: 1,
+      auto_select_max_size_mb: 0,
       metadata_concurrency: 3
     }
   })

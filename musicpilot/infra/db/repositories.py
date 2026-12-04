@@ -62,6 +62,7 @@ DEFAULT_SYSTEM_SETTINGS: dict[str, Any] = {
         "ai_enabled": False,
         "exclude_keywords": DEFAULT_SEARCH_EXCLUDE_KEYWORDS,
         "minimum_seeders": 1,
+        "auto_select_max_size_mb": 0,
         "metadata_concurrency": 3,
     },
 }
