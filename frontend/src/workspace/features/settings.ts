@@ -625,6 +625,10 @@ export function createSettingsActions(state: WorkspaceState, actions: WorkspaceA
   }
 
   async function saveAiSettings() {
+    if (!Number.isSafeInteger(aiForm.value.max_concurrency) || aiForm.value.max_concurrency < 1) {
+      actions.notify('最大并发请求数必须是正整数', 'error')
+      return
+    }
     aiSaving.value = true
     try {
       applyAiSettings(await api<AiSettings>('/api/settings/ai', {

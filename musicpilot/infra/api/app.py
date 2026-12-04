@@ -36,6 +36,7 @@ from sqlalchemy.exc import IntegrityError
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.routing import Route
 
+from musicpilot.adapters.ai_model import AiRequestQueue
 from musicpilot.adapters.bots import (
     TelegramBotAdapter,
     TelegramDashboard,
@@ -1383,12 +1384,13 @@ class AppState:
                 self, TorrentFileListRequest(source=result.source, download_url=result.download_url)
             ),
         )
+        self.ai_request_queue = AiRequestQueue(AiSettings().max_concurrency)
 
         @lru_cache(maxsize=1)
         def reviewer_for(ai: AiSettings) -> ReviewFile:
             return ScrapeAgent(
                 model=ai.model, api_key=ai.api_key, base_url=ai.base_url,
-                lookup=self.metadata_mcp.lookup,
+                lookup=self.metadata_mcp.lookup, request_queue=self.ai_request_queue,
             ).review
 
         self.scraper.reviewer_for = reviewer_for
@@ -2251,6 +2253,9 @@ def create_app() -> FastAPI:
         await state.database.create_all()
         await state.database.migrate_phase_one_schema()
         await state.migrate_legacy_runtime_config()
+        saved = await state.repository.get_system_settings()
+        ai = AiSettings.model_validate(saved.get("ai", {}))
+        state.ai_request_queue.set_limit(ai.max_concurrency)
         migrated_playlist_track_keys = await state.repository.migrate_playlist_track_source_keys()
         if migrated_playlist_track_keys:
             state.add_log(
@@ -3212,10 +3217,16 @@ def create_app() -> FastAPI:
     @app.put("/api/settings/ai", response_model=AiSettings)
     async def save_ai_settings(payload: AiSettings) -> AiSettings:
         async with ai_settings_lock:
-            if payload.api_key == SYSTEM_SECRET_MASK:
+            missing_limit = "max_concurrency" not in payload.model_fields_set
+            if payload.api_key == SYSTEM_SECRET_MASK or missing_limit:
                 saved = await state.repository.get_system_settings()
-                saved_key = saved.get("ai", {}).get("api_key", "")
-                payload = payload.model_copy(update={"api_key": saved_key})
+                previous = AiSettings.model_validate(saved.get("ai", {}))
+                if payload.api_key == SYSTEM_SECRET_MASK:
+                    payload = payload.model_copy(update={"api_key": previous.api_key})
+                if missing_limit:
+                    payload = payload.model_copy(
+                        update={"max_concurrency": previous.max_concurrency}
+                    )
             if payload.base_url:
                 try:
                     url = httpx.URL(payload.base_url)
@@ -3226,6 +3237,7 @@ def create_app() -> FastAPI:
             if payload.enabled and not (payload.base_url and payload.model and payload.api_key):
                 raise HTTPException(422, detail="启用 AI 需要填写 API 地址、模型名称和 API Key。")
             await state.repository.save_ai_settings(payload.model_dump())
+            state.ai_request_queue.set_limit(payload.max_concurrency)
             return _masked_ai_settings(payload)
 
     @app.patch("/api/settings/ai/features", response_model=AiFeatureSettings)
@@ -8816,6 +8828,7 @@ async def _search_agent_for(state: AppState, media: MediaCandidateResponse) -> S
         {"exclude_keywords": preferences.get("exclude_keywords"),
          "minimum_seeders": preferences.get("minimum_seeders"),
          "track_version_control": bool((saved.get("scraping") or {}).get("track_version_control"))},
+        request_queue=state.ai_request_queue,
     )
 
 

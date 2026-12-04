@@ -749,7 +749,9 @@ export function createWorkspaceState(actions: WorkspaceActions) {
     redirect_uri: 'http://127.0.0.1:8000/api/integrations/spotify/callback'
   })
 
-  const aiForm = ref<AiSettings>({ enabled: false, base_url: '', model: '', api_key: '' })
+  const aiForm = ref<AiSettings>({
+    enabled: false, base_url: '', model: '', api_key: '', max_concurrency: 2
+  })
   const aiSaving = ref(false)
 
   const systemForm = ref<SystemSettings>({

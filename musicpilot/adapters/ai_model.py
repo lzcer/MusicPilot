@@ -1,11 +1,145 @@
 from __future__ import annotations
 
+import asyncio
 import json
+import math
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from datetime import UTC
+from email.utils import parsedate_to_datetime
 from typing import Any
+from urllib.parse import urlsplit
 
+from langchain.agents.middleware import AgentMiddleware, AgentState, ModelRequest, ModelResponse
 from langchain_openai import ChatOpenAI
-from openai import APIConnectionError, APIStatusError
+from openai import APIConnectionError, APIStatusError, RateLimitError
 from pydantic import SecretStr
+
+_RATE_LIMIT_RETRIES = 3
+
+
+def _retry_after(exc: APIStatusError, default: float) -> float:
+    value = exc.response.headers.get("retry-after")
+    try:
+        if value is None:
+            seconds = float(exc.response.headers["retry-after-ms"]) / 1000
+        else:
+            try:
+                seconds = float(value)
+            except ValueError:
+                date = parsedate_to_datetime(value)
+                if date.tzinfo is None:
+                    date = date.replace(tzinfo=UTC)
+                seconds = max(0.0, date.timestamp() - time.time())
+        return seconds if math.isfinite(seconds) and seconds >= 0 else default
+    except (KeyError, ValueError, TypeError, OverflowError, OSError):
+        return default
+
+
+def _quota_exhausted(exc: RateLimitError) -> bool:
+    codes = {"insufficient_quota", "insufficient_balance", "billing_hard_limit_reached"}
+    if exc.code in codes or exc.type in codes:
+        return True
+    message = exc.message.casefold()
+    return any(text in message for text in (
+        "exceeded your current quota", "insufficient balance", "余额不足", "配额已用尽",
+    ))
+
+
+class AiRequestQueue(AgentMiddleware[AgentState[Any], Any]):
+    def __init__(self, limit: int) -> None:
+        self._limit = limit
+        self._active = 0
+        self._waiting: dict[asyncio.Event, str] = {}
+        self._cooldowns: dict[str, asyncio.TimerHandle] = {}
+
+    def set_limit(self, limit: int) -> None:
+        self._limit = limit
+        self._wake_next()
+
+    def _wake_next(self) -> None:
+        if self._active >= self._limit:
+            return
+        for turn, service in self._waiting.items():
+            if service not in self._cooldowns:
+                turn.set()
+                return
+
+    @asynccontextmanager
+    async def _slot(self, service: str) -> AsyncIterator[None]:
+        turn = asyncio.Event()
+        self._waiting[turn] = service
+        if service not in self._cooldowns:
+            self._wake_next()
+        try:
+            while True:
+                await turn.wait()
+                if self._active < self._limit and service not in self._cooldowns:
+                    break
+                turn.clear()
+            self._active += 1
+        finally:
+            del self._waiting[turn]
+            self._wake_next()
+        try:
+            yield
+        finally:
+            self._active -= 1
+            self._wake_next()
+
+    def _cool_down(self, service: str, seconds: float) -> None:
+        loop = asyncio.get_running_loop()
+        until = loop.time() + seconds
+        previous = self._cooldowns.get(service)
+        if previous:
+            if previous.when() >= until:
+                return
+            previous.cancel()
+        self._cooldowns[service] = loop.call_at(until, self._resume, service)
+
+    def _resume(self, service: str) -> None:
+        del self._cooldowns[service]
+        self._wake_next()
+
+    async def awrap_model_call(
+        self, request: ModelRequest[Any],
+        handler: Callable[[ModelRequest[Any]], Awaitable[ModelResponse[Any]]],
+    ) -> ModelResponse[Any]:
+        service = urlsplit(str(getattr(request.model, "openai_api_base", ""))).netloc.lower()
+        rate_retries = 0
+        transient_retried = False
+        while True:
+            async with self._slot(service):
+                try:
+                    return await handler(request)
+                except RateLimitError as exc:
+                    if _quota_exhausted(exc):
+                        raise ValueError(
+                            "AI 服务余额不足或配额已用尽（HTTP 429），请检查账户配额"
+                        ) from None
+                    delay = _retry_after(exc, min(2 ** (rate_retries + 1), 8))
+                    self._cool_down(service, delay)
+                    if rate_retries == _RATE_LIMIT_RETRIES:
+                        raise ValueError(
+                            f"AI 服务频率受限（HTTP 429），已重试 {rate_retries} 次，请稍后再试"
+                        ) from None
+                    rate_retries += 1
+                    continue
+                except APIStatusError as exc:
+                    retry = exc.response.headers.get("x-should-retry")
+                    if transient_retried or retry == "false" or (
+                        retry != "true" and exc.status_code not in {408, 409}
+                        and exc.status_code < 500
+                    ):
+                        raise
+                    delay = _retry_after(exc, 0.5)
+                except APIConnectionError:
+                    if transient_retried:
+                        raise
+                    delay = 0.5
+            transient_retried = True
+            await asyncio.sleep(delay)
 
 
 def chat_model(model: str, base_url: str, api_key: SecretStr) -> ChatOpenAI:
@@ -16,7 +150,7 @@ def chat_model(model: str, base_url: str, api_key: SecretStr) -> ChatOpenAI:
         base_url=base_url,
         api_key=api_key,
         timeout=60,
-        max_retries=1,
+        max_retries=0,
         use_responses_api=False,
     )
 

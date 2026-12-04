@@ -837,7 +837,7 @@ async function retrySettings() {
               inset
               label="启用 AI"
             />
-            <div class="settings-grid">
+            <div class="settings-grid mt-4">
               <v-text-field
                 v-model.trim="aiForm.base_url"
                 label="API 地址"
@@ -858,6 +858,15 @@ async function retrySettings() {
                 type="password"
                 autocomplete="new-password"
                 @update:model-value="aiForm.api_key = updateSecret(aiForm.api_key, $event)"
+              />
+              <v-text-field
+                v-model.number="aiForm.max_concurrency"
+                label="最大并发请求数"
+                type="number"
+                min="1"
+                step="1"
+                hint="所有 AI 功能共用此上限，超出的请求按顺序等待。默认 2。"
+                persistent-hint
               />
             </div>
           </v-card-text>

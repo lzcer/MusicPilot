@@ -598,6 +598,7 @@ export type AiSettings = {
   base_url: string
   model: string
   api_key: string
+  max_concurrency: number
 }
 
 export type SystemSettings = {

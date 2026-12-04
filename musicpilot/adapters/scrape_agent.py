@@ -11,7 +11,7 @@ from langchain_openai import ChatOpenAI
 from opencc import OpenCC
 from pydantic import BaseModel, Field, SecretStr
 
-from musicpilot.adapters.ai_model import chat_model, invoke
+from musicpilot.adapters.ai_model import AiRequestQueue, chat_model, invoke
 from musicpilot.core.scrape_review import ScrapeReview, TagField, required_tag_fields
 from musicpilot.ports.metadata import TrackMetadata
 
@@ -72,11 +72,13 @@ class ScrapeAgent:
         model: str,
         base_url: str,
         api_key: str,
+        request_queue: AiRequestQueue,
         lookup: Callable[[str, str, str], Awaitable[list[TrackMetadata]]],
     ) -> None:
         self.model = model
         self.base_url = base_url
         self.api_key = SecretStr(api_key)
+        self.request_queue = request_queue
         self.lookup = lookup
 
     @cached_property
@@ -86,13 +88,15 @@ class ScrapeAgent:
     @cached_property
     def _assessor(self) -> Any:
         return create_agent(
-            self._chat, system_prompt=_ASSESS, response_format=ToolStrategy(TagAssessment)
+            self._chat, middleware=[self.request_queue],
+            system_prompt=_ASSESS, response_format=ToolStrategy(TagAssessment),
         )
 
     @cached_property
     def _finalizer(self) -> Any:
         return create_agent(
-            self._chat, system_prompt=_FINAL, response_format=ToolStrategy(FinalTags)
+            self._chat, middleware=[self.request_queue],
+            system_prompt=_FINAL, response_format=ToolStrategy(FinalTags),
         )
 
     async def review(

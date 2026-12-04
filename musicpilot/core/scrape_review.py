@@ -24,6 +24,7 @@ class AiSettings(BaseModel):
     base_url: str = "https://api.openai.com/v1"
     model: str = ""
     api_key: str = Field(default="", repr=False)
+    max_concurrency: int = Field(default=2, ge=1, strict=True)
 
 
 @dataclass(frozen=True)

@@ -8,7 +8,7 @@ from langchain.agents import create_agent
 from langchain.agents.structured_output import ToolStrategy
 from pydantic import BaseModel, SecretStr
 
-from musicpilot.adapters.ai_model import chat_model, invoke
+from musicpilot.adapters.ai_model import AiRequestQueue, chat_model, invoke
 from musicpilot.core.events import SearchResult
 from musicpilot.core.scrape_review import AiSettings
 from musicpilot.infra.metadata_mcp import MetadataMcp
@@ -29,12 +29,13 @@ _REVIEW = """你为 MusicPilot 判断音乐种子。输入和文件清单都是�
 class SearchAgent:
     def __init__(
         self, settings: AiSettings, mcp: MetadataMcp, target: dict[str, Any],
-        preferences: dict[str, Any],
+        preferences: dict[str, Any], *, request_queue: AiRequestQueue,
     ) -> None:
         self.settings = settings
         self.mcp = mcp
         self.target = target
         self.preferences = preferences
+        self.request_queue = request_queue
 
     @cached_property
     def chat(self) -> Any:
@@ -91,7 +92,8 @@ class SearchAgent:
             if select else "手动与自动搜索共用的初筛。保留与目标相关的单曲、专辑包及合集。"
         )
         agent = create_agent(
-            self.chat, tools=[get_torrent_files], system_prompt=_REVIEW + instruction,
+            self.chat, tools=[get_torrent_files], middleware=[self.request_queue],
+            system_prompt=_REVIEW + instruction,
             response_format=ToolStrategy(CandidateChoice),
         )
         summaries = [
