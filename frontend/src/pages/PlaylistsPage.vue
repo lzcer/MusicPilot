@@ -6,7 +6,7 @@ const {
   playlists,
   playlistLoading,
   playlistLibrarySyncLoadingId,
-  playlistDownloading,
+  playlistStartingIds,
   loadPlaylists,
   openPlaylistImportDialog,
   viewPlaylist,
@@ -168,7 +168,7 @@ const {
                   size="small"
                   title="下载"
                   :aria-label="`下载 ${playlist.name}`"
-                  :loading="playlistDownloading"
+                  :loading="playlistStartingIds.includes(playlist.id)"
                   @click="downloadPlaylist(playlist)"
                 />
                 <v-btn

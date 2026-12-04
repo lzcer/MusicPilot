@@ -57,6 +57,26 @@ export function installWorkspaceEffects(state: WorkspaceState, actions: Workspac
     actions.syncPagePolling()
   })
 
+  watch(
+    () => state.playlistTracksDialog.value || (
+      activePage.value === 'playlists' && state.playlists.value.some((p) => p.status === 'downloading')
+    ),
+    (active, _, onCleanup) => {
+      if (!active) return
+      let pending = false
+      const timer = window.setInterval(async () => {
+        if (document.hidden || pending) return
+        pending = true
+        try {
+          await actions.loadPlaylists(true)
+        } finally {
+          pending = false
+        }
+      }, 5000)
+      onCleanup(() => window.clearInterval(timer))
+    }
+  )
+
   watch(settingsTab, () => {
     actions.syncPagePolling()
   })

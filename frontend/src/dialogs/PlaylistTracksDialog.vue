@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { computed, ref, watch } from 'vue'
 import { useWorkspace } from '../workspace'
 import ScrollableTable from '../components/ScrollableTable.vue'
 import TruncatedTableCell from '../components/TruncatedTableCell.vue'
@@ -17,6 +18,8 @@ const {
   playlistTracksDialog,
   playlistTrackLoading,
   playlistPageDownloading,
+  isPlaylistDownloading,
+  resetPlaylistDownload,
   playlistTrackDownloadStatusOptions,
   playlistTrackLibraryStatusOptions,
   playlistTrackPageLength,
@@ -35,6 +38,25 @@ const {
   playlistTrackStatusText,
   playlistTrackStatusColor
 } = useWorkspace()
+
+const resetConfirmOpen = ref(false)
+const resetting = ref(false)
+const downloadActive = computed(() => !!selectedPlaylist.value && isPlaylistDownloading(selectedPlaylist.value))
+const busyHint = '歌单正在执行下载任务，不允许重置状态。'
+watch([playlistTracksDialog, () => selectedPlaylist.value?.id], () => {
+  resetConfirmOpen.value = false
+})
+
+async function confirmReset() {
+  if (!selectedPlaylist.value || downloadActive.value || resetting.value) return
+  resetting.value = true
+  try {
+    await resetPlaylistDownload(selectedPlaylist.value)
+  } finally {
+    resetting.value = false
+    resetConfirmOpen.value = false
+  }
+}
 </script>
 
 <template>
@@ -93,6 +115,20 @@ const {
           >
             下载本页
           </v-btn>
+          <v-tooltip :text="busyHint" :disabled="!downloadActive" location="bottom">
+            <template #activator="{ props }">
+              <span v-bind="props" :tabindex="downloadActive ? 0 : undefined">
+                <v-btn
+                  variant="tonal"
+                  size="small"
+                  :disabled="!selectedPlaylist || downloadActive || resetting"
+                  @click="resetConfirmOpen = true"
+                >
+                  重置下载状态
+                </v-btn>
+              </span>
+            </template>
+          </v-tooltip>
           <v-btn
             icon="mdi-refresh" color="primary"
             variant="text"
@@ -278,6 +314,21 @@ const {
       </v-card-actions>
     </v-card>
   </v-dialog>
+  <v-dialog v-model="resetConfirmOpen" max-width="420" :persistent="resetting">
+    <v-card title="重置下载状态">
+      <v-card-text>
+        重置将清空此歌单所有曲目的下载状态。音乐库中已有的曲目恢复为「已存在」，其余恢复为「待处理」。确定重置吗？
+        <div v-if="downloadActive" class="mt-2">{{ busyHint }}</div>
+      </v-card-text>
+      <v-card-actions>
+        <v-spacer />
+        <v-btn :disabled="resetting" @click="resetConfirmOpen = false">取消</v-btn>
+        <v-btn color="error" :loading="resetting" :disabled="downloadActive" @click="confirmReset">
+          确定重置
+        </v-btn>
+      </v-card-actions>
+    </v-card>
+  </v-dialog>
 </template>
 
 <style scoped src="../styles/playlist-dialog.css"></style>
@@ -297,7 +348,7 @@ const {
 .playlist-tracks-actions {
   display: flex;
   align-items: center;
-  flex-shrink: 0;
+  flex-wrap: wrap;
   gap: 8px;
 }
 .playlist-tracks-card .dialog-filter-row {

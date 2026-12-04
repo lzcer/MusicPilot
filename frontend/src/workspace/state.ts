@@ -521,7 +521,7 @@ export function createWorkspaceState(actions: WorkspaceActions) {
 
   const downloadItemsLoading = ref(false)
 
-  const playlistDownloading = ref(false)
+  const playlistStartingIds = ref<number[]>([])
 
   const playlistLibrarySyncDialog = ref(false)
 
@@ -1472,7 +1472,7 @@ export function createWorkspaceState(actions: WorkspaceActions) {
     playlistTrackLoading,
     playlistTrackEditSaving,
     downloadItemsLoading,
-    playlistDownloading,
+    playlistStartingIds,
     playlistLibrarySyncDialog,
     playlistLibrarySyncLoadingId,
     playlistLibrarySyncingIds,

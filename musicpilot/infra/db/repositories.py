@@ -73,6 +73,54 @@ SLOW_DB_OPERATION_SECONDS = float(os.getenv("MP_SLOW_DB_OPERATION_SECONDS", "0.5
 SLOW_SYSTEM_TASK_SECONDS = int(os.getenv("MP_SLOW_SYSTEM_TASK_SECONDS", "300"))
 SYSTEM_TASK_EXECUTION_MODE_KEY = "_musicpilot_execution_mode"
 SYSTEM_TASK_EXECUTION_MODE_EXCLUSIVE = "exclusive"
+PLAYLIST_TRACK_ACTIVE_STATUSES = {
+    "queue", "searching", "submitted", "downloading", "completed", "refreshing_library",
+}
+PLAYLIST_TRACK_RETRYABLE_STATUSES = {"failed", "not_found", "deleted", "source_directory_not_found"}
+
+
+def _active_torrent_record() -> ColumnElement[bool]:
+    completed_mode = TorrentRecord.payload["auto_organize_mode"].as_string()
+    return or_(
+        TorrentRecord.status.in_(("queued", "submitted", "downloading", "refreshing_library")),
+        and_(
+            TorrentRecord.status == "completed",
+            or_(completed_mode.is_(None), completed_mode != "directory"),
+        ),
+    )
+
+
+def _playlist_track_download_active() -> ColumnElement[bool]:
+    linked_download = select(TorrentRecord.id).where(
+        TorrentRecord.id == PlaylistTrack.torrent_record_id, _active_torrent_record()
+    ).exists()
+    return or_(PlaylistTrack.download_status.in_(PLAYLIST_TRACK_ACTIVE_STATUSES), linked_download)
+
+
+def _active_playlist_tracks(playlist_id: int) -> ColumnElement[bool]:
+    return (
+        select(PlaylistTrack.id)
+        .where(
+            PlaylistTrack.playlist_id == playlist_id,
+            _playlist_track_download_active(),
+        )
+        .exists()
+    )
+
+
+def _playlist_jobs(playlist_id: int) -> ColumnElement[bool]:
+    return and_(
+        SystemTask.task_type == "PLAYLIST_TRACK_DOWNLOAD",
+        SystemTask.payload["playlist_id"].as_integer() == playlist_id,
+    )
+
+
+def _active_playlist_jobs(playlist_id: int) -> ColumnElement[bool]:
+    return (
+        select(SystemTask.id)
+        .where(_playlist_jobs(playlist_id), SystemTask.status.in_(("WAIT", "RUNNING")))
+        .exists()
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1807,22 +1855,11 @@ class SqlAlchemyMediaRepository:
             return row
 
     async def list_active_download_task_items(self) -> list[TorrentRecordItem]:
-        completed_mode = TorrentRecord.payload["auto_organize_mode"].as_string()
         async with self.database.session() as session:
             result = await session.execute(
                 select(TorrentRecordItem)
                 .join(TorrentRecord, TorrentRecordItem.torrent_record_id == TorrentRecord.id)
-                .where(
-                    or_(
-                        TorrentRecord.status.in_(
-                            ("queued", "submitted", "downloading", "refreshing_library")
-                        ),
-                        and_(
-                            TorrentRecord.status == "completed",
-                            or_(completed_mode.is_(None), completed_mode != "directory"),
-                        ),
-                    )
-                )
+                .where(_active_torrent_record())
                 .order_by(TorrentRecordItem.id.desc())
             )
             return list(result.scalars().all())
@@ -2104,6 +2141,61 @@ class SqlAlchemyMediaRepository:
             await session.refresh(row)
             return row
 
+    async def playlist_download_active(self, playlist_id: int) -> bool:
+        async with self.database.session() as session:
+            return bool(
+                await session.scalar(
+                    select(
+                        or_(
+                            _active_playlist_tracks(playlist_id), _active_playlist_jobs(playlist_id)
+                        )
+                    )
+                )
+            )
+
+    async def finish_playlist_download_if_idle(self, playlist_id: int) -> bool:
+        async with self.database.session() as session:
+            result = await session.execute(
+                update(Playlist)
+                .where(
+                    Playlist.id == playlist_id,
+                    Playlist.status == "downloading",
+                    ~_active_playlist_tracks(playlist_id),
+                )
+                .values(status="synced", last_error=None)
+            )
+            await session.commit()
+            return bool(result.rowcount)
+
+    async def reset_playlist_download_status(self, playlist_id: int) -> bool:
+        async with self.database.session() as session:
+            updated = await session.execute(
+                update(Playlist)
+                .where(
+                    Playlist.id == playlist_id,
+                    ~_active_playlist_tracks(playlist_id),
+                    ~_active_playlist_jobs(playlist_id),
+                )
+                .values(status="synced", last_download_started_at=None, last_error=None)
+            )
+            if not updated.rowcount:
+                return False
+            await session.execute(
+                update(PlaylistTrack)
+                .where(PlaylistTrack.playlist_id == playlist_id)
+                .values(
+                    download_status=case(
+                        (PlaylistTrack.exists_in_library, "existing"), else_="pending"
+                    ),
+                    torrent_record_id=None,
+                    last_download_attempt_at=None,
+                    last_checked_at=None,
+                    last_error=None,
+                )
+            )
+            await session.commit()
+            return True
+
     async def upsert_playlist(
         self,
         *,
@@ -2139,7 +2231,8 @@ class SqlAlchemyMediaRepository:
             row.description = description
             row.cover_url = cover_url
             row.track_count = track_count
-            row.status = "synced"
+            if row.status != "downloading":
+                row.status = "synced"
             row.last_synced_at = synced_at
             row.last_error = None
             row.raw_payload = raw_payload
@@ -2446,17 +2539,28 @@ class SqlAlchemyMediaRepository:
             await session.commit()
             return int(result.rowcount or 0)
 
-    async def list_playlist_tracks_by_torrent_record(
-        self,
-        task_id: int,
-    ) -> list[PlaylistTrack]:
+    async def sync_playlist_download_status(
+        self, task_id: int, status: str, last_error: str | None
+    ) -> set[int]:
         async with self.database.session() as session:
-            result = await session.execute(
-                select(PlaylistTrack)
-                .where(PlaylistTrack.torrent_record_id == task_id)
-                .order_by(PlaylistTrack.playlist_id, PlaylistTrack.position, PlaylistTrack.id)
+            updated = await session.execute(
+                update(PlaylistTrack)
+                .where(
+                    PlaylistTrack.torrent_record_id == task_id,
+                    PlaylistTrack.exists_in_library.is_(False),
+                    PlaylistTrack.download_status != "existing",
+                )
+                .values(
+                    download_status=status,
+                    torrent_record_id=None if status == "deleted" else task_id,
+                    last_checked_at=datetime.now(UTC),
+                    last_error=last_error,
+                )
+                .returning(PlaylistTrack.playlist_id)
             )
-            return list(result.scalars().all())
+            playlist_ids = set(updated.scalars())
+            await session.commit()
+            return playlist_ids
 
     async def list_matched_playlist_library_tracks(
         self,
@@ -2598,35 +2702,33 @@ class SqlAlchemyMediaRepository:
             return added, removed
 
     async def playlist_track_counts(self, playlist_id: int) -> dict[str, int]:
-        tracks = await self.list_playlist_tracks(playlist_id)
-        counts: dict[str, int] = {
-            "track_count": len(tracks),
-            "existing_count": 0,
-            "waiting_count": 0,
-            "submitted_count": 0,
-            "failed_count": 0,
-        }
-        for track in tracks:
-            if track.exists_in_library:
-                counts["existing_count"] += 1
-            if track.download_status == "queue":
-                counts["waiting_count"] += 1
-            if track.download_status in {
-                "submitted",
-                "downloading",
-                "completed",
-                "refreshing_library",
-                "library_refreshed",
-            }:
-                counts["submitted_count"] += 1
-            if track.download_status in {
-                "failed",
-                "not_found",
-                "deleted",
-                "source_directory_not_found",
-            }:
-                counts["failed_count"] += 1
-        return counts
+        status = PlaylistTrack.download_status
+        submitted = (
+            "submitted",
+            "downloading",
+            "completed",
+            "refreshing_library",
+            "library_refreshed",
+        )
+        async with self.database.session() as session:
+            totals = await session.execute(
+                select(
+                    func.count().label("track_count"),
+                    func.count().filter(PlaylistTrack.exists_in_library).label("existing_count"),
+                    func.count().filter(status == "queue").label("waiting_count"),
+                    func.count().filter(status.in_(submitted)).label("submitted_count"),
+                    func.count()
+                    .filter(status.in_(PLAYLIST_TRACK_RETRYABLE_STATUSES))
+                    .label("failed_count"),
+                    or_(
+                        func.count().filter(_playlist_track_download_active()) > 0,
+                        _active_playlist_jobs(playlist_id),
+                    ).label("download_active"),
+                )
+                .select_from(PlaylistTrack)
+                .where(PlaylistTrack.playlist_id == playlist_id)
+            )
+            return {name: int(value) for name, value in totals.mappings().one().items()}
 
     async def list_subscriptions(self) -> list[Subscription]:
         async with self.database.session() as session:

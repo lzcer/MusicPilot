@@ -27,6 +27,7 @@ from pathlib import Path
 from secrets import compare_digest, token_urlsafe
 from typing import Any, Literal
 from urllib.parse import quote, unquote, urlparse
+from weakref import WeakValueDictionary
 
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
@@ -296,6 +297,10 @@ from musicpilot.infra.db.models import (
     TorrentRecord,
     TorrentRecordItem,
 )
+from musicpilot.infra.db.repositories import (
+    PLAYLIST_TRACK_ACTIVE_STATUSES,
+    PLAYLIST_TRACK_RETRYABLE_STATUSES,
+)
 from musicpilot.infra.metadata_mcp import MetadataMcp
 from musicpilot.infra.scheduler import SubscriptionScheduler
 from musicpilot.ports.discovery import (
@@ -326,21 +331,6 @@ DIRECTORY_LIBRARY_NOTIFICATION_MAX_CHARS = 3500
 DOWNLOAD_LIBRARY_NOTIFICATION_TRACK_LIMIT = 10
 SLOW_API_OPERATION_SECONDS = float(os.getenv("MP_SLOW_API_OPERATION_SECONDS", "0.5"))
 SYSTEM_SECRET_MASK = "••••••••"
-PLAYLIST_TRACK_RETRYABLE_STATUSES = {
-    "failed",
-    "not_found",
-    "deleted",
-    "source_directory_not_found",
-}
-PLAYLIST_TRACK_ACTIVE_STATUSES = {
-    "queue",
-    "searching",
-    "submitted",
-    "downloading",
-    "completed",
-    "refreshing_library",
-}
-PLAYLIST_TRACK_SUCCESS_STATUSES = {"existing", "library_refreshed"}
 DOWNLOAD_ITEM_SCRAPE_INCOMPLETE_STATUSES = {"pending", "metadata_searching"}
 DOWNLOAD_ITEM_SCRAPE_DONE_STATUSES = {"metadata_found", "metadata_not_found", "failed"}
 DOWNLOAD_ITEM_ORGANIZE_ACTIVE_STATUSES = {"organizing"}
@@ -4216,80 +4206,62 @@ def create_app() -> FastAPI:
             for item in bindings
         ]
 
+    playlist_download_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
+
+    @asynccontextmanager
+    async def playlist_download_operation(playlist_id: int) -> AsyncIterator[None]:
+        async with playlist_download_locks.setdefault(playlist_id, asyncio.Lock()):
+            if await state.repository.get_playlist(playlist_id) is None:
+                raise HTTPException(status_code=404, detail="Playlist not found.")
+            yield
+
     @app.post("/api/playlists/{playlist_id}/download", response_model=PlaylistDownloadResponse)
     async def download_playlist(playlist_id: int) -> PlaylistDownloadResponse:
-        playlist = await state.repository.get_playlist(playlist_id)
-        if playlist is None:
-            raise HTTPException(status_code=404, detail="Playlist not found.")
-        if playlist.status == "downloading" and await _playlist_has_active_downloads(
-            state,
-            playlist_id,
-        ):
-            state.add_log(
-                "playlist",
-                f"Playlist download already running: playlist_id={playlist_id}",
+        async with playlist_download_operation(playlist_id):
+            if await state.repository.playlist_download_active(playlist_id):
+                return PlaylistDownloadResponse(status="running", playlist_id=playlist_id)
+            await state.repository.update_playlist(
+                playlist_id, status="downloading", last_download_started_at=datetime.now(UTC),
+                last_error=None,
             )
-            return PlaylistDownloadResponse(status="running", playlist_id=playlist_id)
-        await state.repository.update_playlist(
-            playlist_id,
-            status="downloading",
-            last_download_started_at=datetime.now(UTC),
-            last_error=None,
-        )
-        state.add_log(
-            "playlist",
-            f"Playlist download requested: playlist_id={playlist_id}, name={playlist.name}",
-        )
-        await _download_playlist_tracks(state, playlist_id)
-        return PlaylistDownloadResponse(status="started", playlist_id=playlist_id)
+            await _download_playlist_tracks(state, playlist_id)
+            return PlaylistDownloadResponse(status="started", playlist_id=playlist_id)
+
+    @app.post("/api/playlists/{playlist_id}/download/reset", status_code=204)
+    async def reset_playlist_download(playlist_id: int) -> Response:
+        async with playlist_download_operation(playlist_id):
+            busy = "歌单正在执行下载任务，不允许重置状态。"
+            if await state.repository.playlist_download_active(playlist_id):
+                raise HTTPException(status_code=409, detail=busy)
+            await _refresh_playlist_library_matches(state, playlist_id, sync_to_library=False)
+            if not await state.repository.reset_playlist_download_status(playlist_id):
+                raise HTTPException(status_code=409, detail=busy)
+            return Response(status_code=204)
 
     @app.post(
         "/api/playlists/{playlist_id}/tracks/{track_id}/download",
         response_model=PlaylistTrackDownloadResponse,
     )
     async def download_playlist_track(
-        playlist_id: int,
-        track_id: int,
+        playlist_id: int, track_id: int
     ) -> PlaylistTrackDownloadResponse:
-        playlist = await state.repository.get_playlist(playlist_id)
-        if playlist is None:
-            raise HTTPException(status_code=404, detail="Playlist not found.")
-        track = await state.repository.get_playlist_track(track_id)
-        if track is None or track.playlist_id != playlist_id:
-            raise HTTPException(status_code=404, detail="Playlist track not found.")
-        if track.download_status in PLAYLIST_TRACK_ACTIVE_STATUSES:
-            state.add_log(
-                "playlist",
-                "Playlist track download already running: "
-                f"playlist_id={playlist_id}, track={_playlist_track_log_text(track)}",
-            )
+        async with playlist_download_operation(playlist_id):
+            track = await state.repository.get_playlist_track(track_id)
+            if track is None or track.playlist_id != playlist_id:
+                raise HTTPException(status_code=404, detail="Playlist track not found.")
+            status = "running"
+            if track.download_status not in PLAYLIST_TRACK_ACTIVE_STATUSES:
+                if not _playlist_track_can_start_download(track):
+                    raise HTTPException(status_code=409, detail="该单曲当前状态不允许下载或重试。")
+                await state.repository.update_playlist(
+                    playlist_id, status="downloading", last_download_started_at=datetime.now(UTC),
+                    last_error=None,
+                )
+                await _enqueue_playlist_track_download(state, playlist_id, track_id)
+                status = "started"
             return PlaylistTrackDownloadResponse(
-                status="running",
-                playlist_id=playlist_id,
-                track_id=track_id,
+                status=status, playlist_id=playlist_id, track_id=track_id
             )
-        if not _playlist_track_can_start_download(track):
-            raise HTTPException(
-                status_code=409,
-                detail="该单曲当前状态不允许下载或重试。",
-            )
-        state.add_log(
-            "playlist",
-            "Playlist track download requested: "
-            f"playlist_id={playlist_id}, track={_playlist_track_log_text(track)}",
-        )
-        await state.repository.update_playlist(
-            playlist_id,
-            status="downloading",
-            last_download_started_at=datetime.now(UTC),
-            last_error=None,
-        )
-        await _enqueue_playlist_track_download(state, playlist_id, track_id)
-        return PlaylistTrackDownloadResponse(
-            status="started",
-            playlist_id=playlist_id,
-            track_id=track_id,
-        )
 
     @app.get("/api/logs", response_model=list[LogEntryResponse])
     async def logs(limit: int = 200) -> list[LogEntryResponse]:
@@ -5269,6 +5241,11 @@ def _playlist_url_preview_response(
 
 async def _playlist_response(state: AppState, item: Playlist) -> PlaylistResponse:
     counts = await state.repository.playlist_track_counts(item.id)
+    status = item.status
+    if counts["download_active"]:
+        status = "downloading"
+    elif status == "downloading":
+        status = "synced"
     return PlaylistResponse(
         id=item.id,
         platform_connection_id=item.platform_connection_id,
@@ -5283,7 +5260,7 @@ async def _playlist_response(state: AppState, item: Playlist) -> PlaylistRespons
         waiting_count=counts["waiting_count"],
         submitted_count=counts["submitted_count"],
         failed_count=counts["failed_count"],
-        status=item.status,
+        status=status,
         last_synced_at=item.last_synced_at,
         last_download_started_at=item.last_download_started_at,
         last_error=item.last_error,
@@ -5889,8 +5866,6 @@ def _playlist_track_can_start_download(track: PlaylistTrack) -> bool:
     if track.exists_in_library:
         return False
     status = track.download_status
-    if status in PLAYLIST_TRACK_ACTIVE_STATUSES | PLAYLIST_TRACK_SUCCESS_STATUSES:
-        return False
     return status == "pending" or status in PLAYLIST_TRACK_RETRYABLE_STATUSES
 
 
@@ -6094,19 +6069,9 @@ async def _metadata_concurrency(state: AppState) -> int:
     return min(max(concurrency, 1), 20)
 
 
-async def _playlist_has_active_downloads(state: AppState, playlist_id: int) -> bool:
-    tracks = await state.repository.list_playlist_tracks(playlist_id)
-    return any(track.download_status in PLAYLIST_TRACK_ACTIVE_STATUSES for track in tracks)
-
-
 async def _update_playlist_download_completion(state: AppState, playlist_id: int) -> None:
-    playlist = await state.repository.get_playlist(playlist_id)
-    if playlist is None or playlist.status != "downloading":
-        return
-    if await _playlist_has_active_downloads(state, playlist_id):
-        return
-    await state.repository.update_playlist(playlist_id, status="synced", last_error=None)
-    state.add_log("playlist", f"Playlist download finished: playlist_id={playlist_id}")
+    if await state.repository.finish_playlist_download_if_idle(playlist_id):
+        state.add_log("playlist", f"Playlist download finished: playlist_id={playlist_id}")
 
 
 async def _check_and_download_playlist_track(
@@ -6788,26 +6753,14 @@ async def _sync_playlist_tracks_for_download_task(
     state: AppState,
     task: TorrentRecord,
 ) -> None:
-    tracks = await state.repository.list_playlist_tracks_by_torrent_record(task.id)
-    if not tracks:
-        return
     status = _playlist_download_status_for_task(task)
     last_error = (
         task.last_error
         if status in {"failed", "deleted", "interrupted", "source_directory_not_found"}
         else None
     )
-    for track in tracks:
-        if track.exists_in_library or track.download_status == "existing":
-            continue
-        await state.repository.update_playlist_track(
-            track.id,
-            download_status=status,
-            torrent_record_id=None if status == "deleted" else track.torrent_record_id,
-            last_checked_at=datetime.now(UTC),
-            last_error=last_error,
-        )
-    for playlist_id in {track.playlist_id for track in tracks}:
+    playlist_ids = await state.repository.sync_playlist_download_status(task.id, status, last_error)
+    for playlist_id in playlist_ids:
         await _update_playlist_download_completion(state, playlist_id)
 
 
@@ -6815,18 +6768,10 @@ async def _mark_playlist_tracks_for_deleted_download_task(
     state: AppState,
     task_id: int,
 ) -> None:
-    tracks = await state.repository.list_playlist_tracks_by_torrent_record(task_id)
-    for track in tracks:
-        if track.exists_in_library or track.download_status == "existing":
-            continue
-        await state.repository.update_playlist_track(
-            track.id,
-            download_status="deleted",
-            torrent_record_id=None,
-            last_checked_at=datetime.now(UTC),
-            last_error="下载任务已删除。",
-        )
-    for playlist_id in {track.playlist_id for track in tracks}:
+    playlist_ids = await state.repository.sync_playlist_download_status(
+        task_id, "deleted", "下载任务已删除。"
+    )
+    for playlist_id in playlist_ids:
         await _update_playlist_download_completion(state, playlist_id)
 
 

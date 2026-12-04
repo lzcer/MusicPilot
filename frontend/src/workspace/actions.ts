@@ -186,7 +186,7 @@ export interface WorkspaceActions {
   confirmMergeArtists(): Promise<void>
   loadSites(): Promise<void>
   loadMusicPlatforms(): Promise<void>
-  loadPlaylists(): Promise<void>
+  loadPlaylists(silent?: boolean): Promise<void>
   openMusicPlatformDialog(): void
   connectMusicPlatform(): Promise<void>
   reauthorizeMusicPlatform(platform: MusicPlatform): Promise<void>
@@ -216,6 +216,8 @@ export interface WorkspaceActions {
   applyPlaylistLibrarySyncBinding(mediaServerId: string): void
   syncPlaylistToLibrary(): Promise<void>
   downloadPlaylist(playlist: Playlist): Promise<void>
+  isPlaylistDownloading(playlist: Playlist): boolean
+  resetPlaylistDownload(playlist: Playlist): Promise<void>
   isPlaylistTrackDownloading(trackId: number): boolean
   canStartPlaylistTrackDownload(track: PlaylistTrack): boolean
   isPlaylistTrackRetry(track: PlaylistTrack): boolean

@@ -70,7 +70,7 @@ export function createPlaylistsActions(state: WorkspaceState, actions: Workspace
     playlistLibrarySyncBindings,
     playlistLibrarySyncForm,
     playlistLibrarySyncDialog,
-    playlistDownloading,
+    playlistStartingIds,
     playlistTrackDownloadingIds,
     playlistTrackRetryableStatuses,
     playlistPageDownloading,
@@ -82,14 +82,22 @@ export function createPlaylistsActions(state: WorkspaceState, actions: Workspace
     musicPlatforms.value = await api<MusicPlatform[]>('/api/music-platforms')
   }
 
-  async function loadPlaylists() {
-    playlistLoading.value = true
+  let playlistListRequest = 0
+  async function loadPlaylists(silent = false) {
+    if (silent && playlistLoading.value) return
+    const request = ++playlistListRequest
+    if (!silent) playlistLoading.value = true
     try {
-      playlists.value = await api<Playlist[]>('/api/playlists')
+      const rows = await api<Playlist[]>('/api/playlists', { cache: 'no-store' })
+      if (request !== playlistListRequest) return
+      playlists.value = rows
+      if (selectedPlaylist.value) {
+        selectedPlaylist.value = rows.find((item) => item.id === selectedPlaylist.value?.id) ?? null
+      }
     } catch (error) {
-      actions.notify(error instanceof Error ? error.message : '歌单加载失败', 'error')
+      if (!silent) actions.notify(error instanceof Error ? error.message : '歌单加载失败', 'error')
     } finally {
-      playlistLoading.value = false
+      if (request === playlistListRequest) playlistLoading.value = false
     }
   }
 
@@ -258,7 +266,7 @@ export function createPlaylistsActions(state: WorkspaceState, actions: Workspace
     playlistTrackTotal.value = 0
     locatedPlaylistTrackId.value = trackId
     playlistTracksDialog.value = true
-    await loadPlaylistTracks(playlist)
+    await Promise.all([loadPlaylistTracks(playlist), loadPlaylists(true)])
   }
 
   async function loadPlaylistTracks(playlist: Playlist) {
@@ -588,16 +596,46 @@ export function createPlaylistsActions(state: WorkspaceState, actions: Workspace
     }
   }
 
+  function isPlaylistDownloading(playlist: Playlist) {
+    return playlist.status === 'downloading' || playlistStartingIds.value.includes(playlist.id)
+  }
+
+  function finishPlaylistStart(playlistId: number) {
+    const index = playlistStartingIds.value.indexOf(playlistId)
+    if (index >= 0) playlistStartingIds.value.splice(index, 1)
+  }
+
+  async function refreshPlaylistDownload(playlist: Playlist) {
+    await Promise.all([
+      loadPlaylists(),
+      playlistTracksDialog.value && selectedPlaylist.value?.id === playlist.id
+        ? loadPlaylistTracks(playlist)
+        : undefined
+    ])
+  }
+
+  async function resetPlaylistDownload(playlist: Playlist) {
+    try {
+      await api(`/api/playlists/${playlist.id}/download/reset`, { method: 'POST' })
+      if (selectedPlaylist.value?.id === playlist.id) playlistTrackPage.value = 1
+      actions.notify('歌单下载状态已重置')
+    } catch (error) {
+      actions.notify(error instanceof Error ? error.message : '重置下载状态失败', 'error')
+    } finally {
+      await refreshPlaylistDownload(playlist)
+    }
+  }
+
   async function downloadPlaylist(playlist: Playlist) {
-    playlistDownloading.value = true
+    playlistStartingIds.value.push(playlist.id)
     try {
       await api(`/api/playlists/${playlist.id}/download`, { method: 'POST' })
-      await Promise.all([loadPlaylists(), actions.loadDownloads()])
+      await Promise.all([refreshPlaylistDownload(playlist), actions.loadDownloads()])
       actions.notify('歌单下载任务已开始')
     } catch (error) {
       actions.notify(error instanceof Error ? error.message : '歌单下载失败', 'error')
     } finally {
-      playlistDownloading.value = false
+      finishPlaylistStart(playlist.id)
     }
   }
 
@@ -642,14 +680,16 @@ export function createPlaylistsActions(state: WorkspaceState, actions: Workspace
     const playlist = selectedPlaylist.value
     if (!playlist || !canStartPlaylistTrackDownload(track)) return
     playlistTrackDownloadingIds.value = [...playlistTrackDownloadingIds.value, track.id]
+    playlistStartingIds.value.push(playlist.id)
     try {
       await requestPlaylistTrackDownload(playlist, track)
       markPlaylistTracksQueued([track.id])
-      await Promise.all([loadPlaylistTracks(playlist), actions.loadDownloads()])
+      await Promise.all([refreshPlaylistDownload(playlist), actions.loadDownloads()])
       actions.notify('单曲下载任务已开始')
     } catch (error) {
       actions.notify(error instanceof Error ? error.message : '单曲下载失败', 'error')
     } finally {
+      finishPlaylistStart(playlist.id)
       playlistTrackDownloadingIds.value = playlistTrackDownloadingIds.value.filter(
         (id) => id !== track.id
       )
@@ -665,6 +705,7 @@ export function createPlaylistsActions(state: WorkspaceState, actions: Workspace
       return
     }
     const trackIds = tracks.map((track) => track.id)
+    playlistStartingIds.value.push(playlist.id)
     playlistPageDownloading.value = true
     playlistTrackDownloadingIds.value = Array.from(
       new Set([...playlistTrackDownloadingIds.value, ...trackIds])
@@ -680,7 +721,7 @@ export function createPlaylistsActions(state: WorkspaceState, actions: Workspace
       if (succeededIds.length) {
         markPlaylistTracksQueued(succeededIds)
       }
-      await Promise.all([loadPlaylistTracks(playlist), actions.loadDownloads()])
+      await Promise.all([refreshPlaylistDownload(playlist), actions.loadDownloads()])
       if (failedCount) {
         actions.notify(
           `本页下载已触发：成功 ${succeededIds.length} 首，失败 ${failedCount} 首`,
@@ -692,6 +733,7 @@ export function createPlaylistsActions(state: WorkspaceState, actions: Workspace
     } catch (error) {
       actions.notify(error instanceof Error ? error.message : '本页下载失败', 'error')
     } finally {
+      finishPlaylistStart(playlist.id)
       playlistPageDownloading.value = false
       playlistTrackDownloadingIds.value = playlistTrackDownloadingIds.value.filter(
         (id) => !trackIds.includes(id)
@@ -755,6 +797,8 @@ export function createPlaylistsActions(state: WorkspaceState, actions: Workspace
     applyPlaylistLibrarySyncBinding,
     syncPlaylistToLibrary,
     downloadPlaylist,
+    isPlaylistDownloading,
+    resetPlaylistDownload,
     isPlaylistTrackDownloading,
     canStartPlaylistTrackDownload,
     isPlaylistTrackRetry,
