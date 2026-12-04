@@ -5,6 +5,7 @@ import type {
   DownloaderConfig,
   MediaServerConfig,
   NotifierConfig,
+  AiSettings,
   SystemSettings,
   DirectoryMonitorStatus,
   DirectoryMonitorErrorDetail,
@@ -44,6 +45,8 @@ export function createSettingsActions(state: WorkspaceState, actions: WorkspaceA
     sites,
     musicPlatforms,
     playlists,
+    aiForm,
+    aiSaving,
     systemForm,
     directoryMonitorStatus,
     directoryMonitorDialogContext,
@@ -71,6 +74,7 @@ export function createSettingsActions(state: WorkspaceState, actions: WorkspaceA
       downloaders: loadDownloaders,
       mediaServers: loadMediaServers,
       notifiers: loadNotifiers,
+      ai: loadAiSettings,
       system: loadSystemSettings,
       about: loadAboutInfo
     }
@@ -608,8 +612,33 @@ export function createSettingsActions(state: WorkspaceState, actions: WorkspaceA
     }
   }
 
+  function applyAiSettings(settings: AiSettings) {
+    aiForm.value = settings
+    systemForm.value.ai_enabled = settings.enabled
+  }
+
+  async function loadAiSettings() {
+    applyAiSettings(await api<AiSettings>('/api/settings/ai'))
+  }
+
+  async function saveAiSettings() {
+    aiSaving.value = true
+    try {
+      applyAiSettings(await api<AiSettings>('/api/settings/ai', {
+        method: 'PUT',
+        body: JSON.stringify(aiForm.value)
+      }))
+      actions.notify('AI 设置已保存')
+    } catch (error) {
+      actions.notify(error instanceof Error ? error.message : 'AI 设置保存失败', 'error')
+    } finally {
+      aiSaving.value = false
+    }
+  }
+
   function applySystemSettings(settings: Partial<SystemSettings>) {
     systemForm.value = {
+      ai_enabled: settings.ai_enabled ?? systemForm.value.ai_enabled,
       proxy: {
         ...systemForm.value.proxy,
         ...(settings.proxy ?? {})
@@ -694,9 +723,10 @@ export function createSettingsActions(state: WorkspaceState, actions: WorkspaceA
         Number.MAX_SAFE_INTEGER,
         10
       )
+      const { proxy, scraping, search } = systemForm.value
       const settings = await api<SystemSettings>('/api/settings/system', {
         method: 'POST',
-        body: JSON.stringify(systemForm.value)
+        body: JSON.stringify({ proxy, scraping, search })
       })
       applySystemSettings(settings)
       await loadDirectoryMonitorStatus()
@@ -935,6 +965,7 @@ export function createSettingsActions(state: WorkspaceState, actions: WorkspaceA
     openDirectoryMonitorFailureDialog,
     updateAutoOrganize,
     saveSystemSettings,
+    saveAiSettings,
     retryNativeDirectoryMonitor,
     useDirectoryMonitorPolling,
     switchToDownloaderMonitor,

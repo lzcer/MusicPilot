@@ -21,6 +21,7 @@ from collections import Counter, OrderedDict, deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from functools import lru_cache
 from html import escape
 from pathlib import Path
 from secrets import compare_digest, token_urlsafe
@@ -33,6 +34,7 @@ from fastapi.responses import HTMLResponse, StreamingResponse
 from opencc import OpenCC
 from sqlalchemy.exc import IntegrityError
 from starlette.middleware.gzip import GZipMiddleware
+from starlette.routing import Route
 
 from musicpilot.adapters.bots import (
     TelegramBotAdapter,
@@ -94,6 +96,7 @@ from musicpilot.adapters.music_platforms.spotify import (
     refresh_token_expiry,
     token_expiry,
 )
+from musicpilot.adapters.scrape_agent import ScrapeAgent
 from musicpilot.core.artist import (
     ArtistService,
     artist_identity_candidates,
@@ -117,6 +120,7 @@ from musicpilot.core.events import NotifyEvent, SearchEvent, SearchResult
 from musicpilot.core.metadata import MetadataCascade
 from musicpilot.core.pipeline import MusicPipeline
 from musicpilot.core.processor import MediaProcessor
+from musicpilot.core.scrape_review import AiSettings, ReviewFile
 from musicpilot.core.scraping import (
     AUDIO_EXTENSIONS,
     AlbumIdentityLease,
@@ -289,6 +293,7 @@ from musicpilot.infra.db.models import (
     TorrentRecord,
     TorrentRecordItem,
 )
+from musicpilot.infra.metadata_mcp import MetadataMcp
 from musicpilot.infra.scheduler import SubscriptionScheduler
 from musicpilot.ports.discovery import (
     DiscoveryChartItem,
@@ -849,21 +854,27 @@ class DownloadItemScrapeExecutor:
         item_id = _optional_int(payload.get("item_id"))
         if item_id is None:
             raise ValueError("Download item scrape task payload is incomplete.")
-        item = await _scrape_download_task_item(self.state, item_id)
+        source_file = (
+            _optional_string(payload.get("source_file")) if payload.get("organize_after_scrape")
+            else None
+        )
+        ai_file_review = False
+        if source_file:
+            config = scraping_config_from_payload(await self.state.repository.get_system_settings())
+            ai_file_review = config.enabled and config.ai_enabled
+        if ai_file_review:
+            item = await self.state.repository.get_download_task_item(item_id)
+        else:
+            item = await _scrape_download_task_item(self.state, item_id)
         next_tasks: list[TaskCreate] = []
-        if item is not None and bool(payload.get("organize_after_scrape")):
-            source_file = _optional_string(payload.get("source_file"))
-            if source_file:
-                record = await self.state.repository.get_download_task(item.torrent_record_id)
-                if record is not None:
-                    organize_task = await _download_item_organize_task_if_needed(
-                        self.state,
-                        record,
-                        item,
-                        Path(source_file),
-                    )
-                    if organize_task is not None:
-                        next_tasks.append(organize_task)
+        if item is not None and source_file:
+            record = await self.state.repository.get_download_task(item.torrent_record_id)
+            if record is not None:
+                organize_task = await _download_item_organize_task_if_needed(
+                    self.state, record, item, Path(source_file),
+                )
+                if organize_task is not None:
+                    next_tasks.append(organize_task)
         return TaskExecutionResult(
             result={
                 "item_id": item_id,
@@ -1336,6 +1347,16 @@ class AppState:
             tag_writer=MutagenTagWriter(),
             artist_service=self.artist_service,
         )
+        self.metadata_mcp = MetadataMcp(self.scraper.search_metadata_candidates)
+
+        @lru_cache(maxsize=1)
+        def reviewer_for(ai: AiSettings) -> ReviewFile:
+            return ScrapeAgent(
+                model=ai.model, api_key=ai.api_key, base_url=ai.base_url,
+                lookup=self.metadata_mcp.lookup,
+            ).review
+
+        self.scraper.reviewer_for = reviewer_for
         self.configured_notifiers: tuple[TelegramHttpNotifier, ...] = ()
         self.bots: tuple[TelegramBotAdapter, ...] = ()
         self._bots_started = False
@@ -1390,6 +1411,19 @@ class AppState:
         self.pipeline.indexers = self.indexers
 
     async def migrate_legacy_runtime_config(self) -> None:
+        if self.settings.ai_model or self.settings.ai_api_key:
+            saved = await self.repository.get_system_settings()
+            if "ai" not in saved:
+                ai = AiSettings(
+                    enabled=bool(
+                        saved.get("scraping", {}).get("ai_enabled")
+                        and self.settings.ai_model and self.settings.ai_api_key
+                    ),
+                    base_url=self.settings.ai_base_url,
+                    model=self.settings.ai_model,
+                    api_key=self.settings.ai_api_key,
+                )
+                await self.repository.save_ai_settings(ai.model_dump())
         path = self.settings.runtime_config
         if not path.exists():
             return
@@ -2216,7 +2250,8 @@ def create_app() -> FastAPI:
         state.start_library_storage_refresh()
         state.scheduler.start()
         await state.start_bots()
-        yield
+        async with state.metadata_mcp.server.session_manager.run():
+            yield
         state.add_log("system", "MusicPilot stopping")
         root_logger.removeHandler(state.log_handler)
         await state.stop_download_polling()
@@ -2230,9 +2265,10 @@ def create_app() -> FastAPI:
             state.metadata_site_search_worker.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await state.metadata_site_search_worker
-        for task in state._background_tasks:
+        background_tasks = tuple(state._background_tasks)
+        for task in background_tasks:
             task.cancel()
-        for task in state._background_tasks:
+        for task in background_tasks:
             with contextlib.suppress(asyncio.CancelledError):
                 await task
         await state.stop_bots()
@@ -2260,6 +2296,9 @@ def create_app() -> FastAPI:
         title=settings.app_name,
         lifespan=lifespan,
         dependencies=[Depends(require_session)],
+    )
+    app.router.routes.append(
+        Route("/api/mcp", state.metadata_mcp, methods=["POST", "GET", "DELETE"])
     )
 
     @app.middleware("http")
@@ -3119,6 +3158,32 @@ def create_app() -> FastAPI:
     @app.get("/api/settings/system", response_model=SystemSettingsResponse)
     async def system_settings() -> SystemSettingsResponse:
         return _system_settings_response(await state.repository.get_system_settings())
+
+    ai_settings_lock = asyncio.Lock()
+
+    @app.get("/api/settings/ai", response_model=AiSettings)
+    async def ai_settings() -> AiSettings:
+        saved = await state.repository.get_system_settings()
+        return _masked_ai_settings(AiSettings.model_validate(saved.get("ai", {})))
+
+    @app.put("/api/settings/ai", response_model=AiSettings)
+    async def save_ai_settings(payload: AiSettings) -> AiSettings:
+        async with ai_settings_lock:
+            if payload.api_key == SYSTEM_SECRET_MASK:
+                saved = await state.repository.get_system_settings()
+                saved_key = saved.get("ai", {}).get("api_key", "")
+                payload = payload.model_copy(update={"api_key": saved_key})
+            if payload.base_url:
+                try:
+                    url = httpx.URL(payload.base_url)
+                except httpx.InvalidURL:
+                    url = None
+                if not url or url.scheme not in {"https", "http"} or not url.host or url.userinfo:
+                    raise HTTPException(422, detail="请填写有效的 HTTP 或 HTTPS API 地址。")
+            if payload.enabled and not (payload.base_url and payload.model and payload.api_key):
+                raise HTTPException(422, detail="启用 AI 需要填写 API 地址、模型名称和 API Key。")
+            await state.repository.save_ai_settings(payload.model_dump())
+            return _masked_ai_settings(payload)
 
     @app.get(
         "/api/settings/directory-monitor/status",
@@ -8981,8 +9046,13 @@ def _notifier_response(item: NotifierChannel) -> NotifierResponse:
     )
 
 
+def _masked_ai_settings(ai: AiSettings) -> AiSettings:
+    return ai.model_copy(update={"api_key": SYSTEM_SECRET_MASK if ai.api_key else ""})
+
+
 def _system_settings_response(payload: dict[str, Any]) -> SystemSettingsResponse:
     response_payload = copy.deepcopy(payload)
+    response_payload["ai_enabled"] = bool(response_payload.pop("ai", {}).get("enabled"))
     discovery = response_payload.get("discovery")
     if not isinstance(discovery, dict):
         discovery = {}

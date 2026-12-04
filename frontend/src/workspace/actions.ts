@@ -310,6 +310,7 @@ export interface WorkspaceActions {
   openDirectoryMonitorFailureDialog(): void
   updateAutoOrganize(value: 'downloader' | 'directory'): void
   saveSystemSettings(): Promise<void>
+  saveAiSettings(): Promise<void>
   retryNativeDirectoryMonitor(): Promise<void>
   useDirectoryMonitorPolling(): Promise<void>
   switchToDownloaderMonitor(): Promise<void>

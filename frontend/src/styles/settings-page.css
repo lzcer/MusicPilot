@@ -105,6 +105,9 @@
   max-width: none;
   min-width: 0;
 }
+#scraping-settings {
+  scroll-margin-top: 80px;
+}
 .settings-card > .v-card-title {
   padding: 20px 24px;
   font-size: 17px;

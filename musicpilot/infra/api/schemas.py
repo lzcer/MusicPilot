@@ -822,6 +822,7 @@ class ProxySettings(BaseModel):
 
 class ScrapingSettings(BaseModel):
     enabled: bool = False
+    ai_enabled: bool = False
     auto_organize: Literal["downloader", "directory"] = "downloader"
     directory_monitor_mode: Literal["native", "polling"] = "native"
     directory_monitor_poll_interval_seconds: int = Field(default=60, ge=30)
@@ -842,6 +843,13 @@ class ScrapingSettings(BaseModel):
     duplicate_handling: Literal["ignore", "overwrite", "keep_largest"] = "ignore"
     track_version_control: bool = False
 
+    @field_validator("scrape_when_missing", "required_metadata", mode="before")
+    @classmethod
+    def remove_implicit_title(cls, value: object) -> object:
+        if isinstance(value, list):
+            return [field for field in value if field != "title"]
+        return value
+
 
 class SearchSettings(BaseModel):
     exclude_keywords: str = DEFAULT_SEARCH_EXCLUDE_KEYWORDS
@@ -861,6 +869,7 @@ class SystemSettingsRequest(BaseModel):
 
 
 class SystemSettingsResponse(BaseModel):
+    ai_enabled: bool = False
     proxy: ProxySettings = Field(default_factory=ProxySettings)
     discovery: DiscoverySettings = Field(default_factory=DiscoverySettings)
     scraping: ScrapingSettings = Field(default_factory=ScrapingSettings)

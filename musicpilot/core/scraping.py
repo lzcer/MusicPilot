@@ -5,9 +5,10 @@ import logging
 import os
 import re
 import shutil
+import tempfile
 import unicodedata
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Literal, cast
 from weakref import WeakValueDictionary
@@ -16,6 +17,13 @@ from opencc import OpenCC
 
 from musicpilot.core.artist import ArtistService, split_artist_credit
 from musicpilot.core.metadata import MetadataCascade
+from musicpilot.core.scrape_review import (
+    AiSettings,
+    ReviewFile,
+    ScrapeReview,
+    TagField,
+    required_tag_fields,
+)
 from musicpilot.core.track_variants import (
     TrackVariantSignature,
     build_track_variant_signature,
@@ -32,7 +40,7 @@ _t2s = OpenCC("t2s")  # Traditional → Simplified
 ScrapingMode = Literal["source", "mapped", "copy"]
 AutoOrganizeMode = Literal["downloader", "directory"]
 DirectoryMonitorMode = Literal["native", "polling"]
-RequiredMetadata = Literal["album", "artist", "lyrics", "cover"]
+RequiredMetadata = TagField
 ClassifyBy = Literal["artist", "album", "artist_album"]
 DuplicateHandling = Literal["ignore", "overwrite", "keep_largest"]
 PathOperationCause = Literal[
@@ -161,12 +169,20 @@ class ScrapingConfig:
     mapped_directory: Path | None = None
     scrape_when_missing: tuple[RequiredMetadata, ...] = ()
     max_scrape_attempt: bool = False
-    required_metadata: tuple[RequiredMetadata, ...] = ()
+    required_metadata: tuple[RequiredMetadata, ...] = ("title",)
     auto_rename: bool = False
     auto_classify: bool = False
     classify_by: ClassifyBy = "artist"
     duplicate_handling: DuplicateHandling = "ignore"
     track_version_control: bool = False
+    ai_settings: AiSettings | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "required_metadata", required_tag_fields(self.required_metadata))
+
+    @property
+    def ai_enabled(self) -> bool:
+        return self.ai_settings is not None and self.ai_settings.enabled
 
 
 @dataclass(frozen=True, slots=True)
@@ -252,6 +268,7 @@ class _OperationReasonContext:
     writes_tags: bool = False
     path_cause: PathOperationCause | None = None
     completed: bool = False
+    ai_reason: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -313,6 +330,7 @@ class LocalMusicScraper:
         self.metadata = metadata
         self.tag_writer = tag_writer
         self.artist_service = artist_service
+        self.reviewer_for: Callable[[AiSettings], ReviewFile] | None = None
         self._album_cover_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
     async def process_download(
@@ -372,7 +390,7 @@ class LocalMusicScraper:
 
         candidate_cache = dict(cached_metadata or {})
         lookup_completed_paths = set(metadata_lookup_completed_files or set())
-        if preload_metadata:
+        if preload_metadata and not config.ai_enabled:
             lookup_completed_paths.update(
                 await self._preload_metadata_candidates(
                     audio_files,
@@ -601,6 +619,8 @@ class LocalMusicScraper:
         *,
         inferred_metadata: TrackMetadata | None = None,
     ) -> tuple[TrackMetadata, ...]:
+        if config.ai_enabled:
+            return ()
         dir_inferred = (
             {source_file: inferred_metadata}
             if inferred_metadata is not None
@@ -626,7 +646,9 @@ class LocalMusicScraper:
         cached_candidates: tuple[TrackMetadata, ...],
         contextual_metadata: ContextualMetadata | None,
     ) -> tuple[Path, tuple[TrackMetadata, ...], TrackMetadata | None] | None:
-        source_metadata = await asyncio.to_thread(read_track_metadata, source_file)
+        source_metadata = await asyncio.to_thread(
+            read_track_metadata, source_file, fallback_title=False
+        )
         raw_dir_meta = await self._resolve_filename_artist_title(
             dir_inferred.get(source_file),
             source_file,
@@ -781,7 +803,10 @@ class LocalMusicScraper:
         mapped_files = 0
         updated_files = 0
         moved_files = 0
-        source_metadata = await asyncio.to_thread(read_track_metadata, source_file)
+        use_ai = config.ai_enabled and forced_metadata is None
+        source_metadata = await asyncio.to_thread(
+            read_track_metadata, source_file, fallback_title=False
+        )
         raw_dir_meta = await self._resolve_filename_artist_title(
             (dir_inferred or {}).get(source_file),
             source_file,
@@ -804,6 +829,7 @@ class LocalMusicScraper:
         tag_writer = self.tag_writer
         metadata_gain: tuple[RequiredMetadata, ...] = ()
         should_write_tags = forced_metadata is not None
+        review: ScrapeReview | None = None
 
         def build_operation_reason(
             *,
@@ -822,6 +848,7 @@ class LocalMusicScraper:
                     writes_tags=writes_tags,
                     path_cause=path_result.cause if path_result is not None else None,
                     completed=completed,
+                    ai_reason=review.reason if review else None,
                 )
             )
 
@@ -830,7 +857,7 @@ class LocalMusicScraper:
         identity_references: tuple[_IdentityReference, ...] = (
             _IdentityReference("source", match_metadata),
         )
-        if forced_metadata is None and contextual_metadata is not None:
+        if not use_ai and forced_metadata is None and contextual_metadata is not None:
             metadata = _merge_metadata(metadata, contextual_metadata.metadata)
             match_metadata = _merge_metadata(match_metadata, contextual_metadata.metadata)
             fallback_metadata = contextual_metadata.metadata
@@ -839,7 +866,7 @@ class LocalMusicScraper:
                 _IdentityReference("contextual", contextual_metadata.metadata),
             )
             requires_identity_verification = contextual_metadata.verify_identity
-        elif forced_metadata is None:
+        elif not use_ai and forced_metadata is None:
             requires_identity_verification = _metadata_requires_identity_verification(
                 source_metadata,
                 match_metadata,
@@ -909,6 +936,35 @@ class LocalMusicScraper:
                     0,
                     0,
                 )
+        elif use_ai:
+            if self.reviewer_for is None or config.ai_settings is None:
+                raise ValueError("AI 刮削服务尚未配置")
+            context = {
+                "filename": source_file.name,
+                "folders": [parent.name for parent in list(source_file.parents)[:3] if parent.name],
+                "inferred_from_path": asdict(raw_dir_meta) if raw_dir_meta else None,
+                "album_context": asdict(contextual_metadata) if contextual_metadata else None,
+                "track_version_control": config.track_version_control,
+                "max_scrape_attempt": config.max_scrape_attempt,
+            }
+            review = await self.reviewer_for(config.ai_settings)(
+                source_metadata, context, config.scrape_when_missing, config.required_metadata
+            )
+            if config.track_version_control and review.query and review.candidate:
+                score = await _candidate_match_score(
+                    review.query, review.candidate, artist_service=self.artist_service,
+                    reference_file=source_file,
+                )
+                if not score.variants_match or not score.collaboration_matches:
+                    raise ValueError("AI 候选与文件的歌曲版本或合作歌手不一致")
+            metadata = review.metadata
+            if not metadata.title.strip():
+                raise ValueError("AI 刮削未能确认歌名")
+            match_metadata = duplicate_source_metadata = metadata
+            candidate_count = review.candidate_count
+            candidate_stage = "ai_review"
+            metadata_gain = review.changed_fields
+            should_write_tags = bool(review.changed_fields)
         elif requires_identity_verification:
             if metadata_lookup_completed:
                 candidates = cached_candidates
@@ -1281,12 +1337,12 @@ class LocalMusicScraper:
                 0,
             )
 
-        if writes_tags:
+        if writes_tags and review is None:
             metadata = await _normalize_metadata_for_tag_write(
                 metadata,
                 self.artist_service,
             )
-        elif self.artist_service is not None:
+        elif review is None and self.artist_service is not None:
             canonical = await self.artist_service.get_canonical_name(metadata.artist)
             if canonical is not None:
                 metadata = replace(metadata, artist=canonical)
@@ -1321,10 +1377,10 @@ class LocalMusicScraper:
                 raise RuntimeError("Album identity lease holder is unavailable.")
             album_lease_holder.append(lease)
             album_identity = lease.identity
-            metadata = replace(
-                metadata,
-                album_artist=album_identity.album_artist or metadata.album_artist,
-            )
+            if review is None:
+                metadata = replace(
+                    metadata, album_artist=album_identity.album_artist or metadata.album_artist
+                )
 
         duplicate_match = await _find_duplicate_media(
             _duplicate_metadata_candidates(
@@ -1480,12 +1536,37 @@ class LocalMusicScraper:
         try:
             if writes_tags:
                 assert tag_writer is not None
-                await tag_writer.write(
-                    working_file,
-                    metadata,
-                    album_identity=album_identity,
-                )
-                updated_files += 1
+                if review is not None:
+                    optional_fields = tuple(
+                        field for field in review.changed_fields
+                        if field not in config.required_metadata
+                    )
+                    written = await tag_writer.write(
+                        working_file, metadata, fields=review.changed_fields,
+                        optional_fields=optional_fields,
+                        trigger_fields=scrape_fields,
+                    )
+                    if written is not None:
+                        actual_artist = _classification_artist(written, config)
+                        if actual_artist != _classification_artist(metadata, config):
+                            classification_artist = actual_artist
+                        metadata = written
+                        metadata_gain = _changed_metadata_fields(
+                            source_metadata, written, review.changed_fields
+                        )
+                        writes_tags = bool(metadata_gain)
+                        if not writes_tags:
+                            if config.mode == "mapped" and path_result is not None:
+                                path_result = await asyncio.to_thread(
+                                    _relink_unmodified_copy, source_file, path_result,
+                                )
+                                operation_type = path_result.operation_type
+                            operation_reason = build_operation_reason(
+                                path_result=path_result, completed=True,
+                            )
+                else:
+                    await tag_writer.write(working_file, metadata, album_identity=album_identity)
+                updated_files += int(writes_tags)
                 validate_cover = (
                     "cover" in config.required_metadata or "cover" in metadata_gain
                 )
@@ -1921,6 +2002,7 @@ def scraping_config_from_payload(payload: dict[str, object]) -> ScrapingConfig:
         directory_monitor_notification_delay_seconds = 10
     if duplicate_handling not in {"ignore", "overwrite", "keep_largest"}:
         duplicate_handling = "ignore"
+    ai = AiSettings.model_validate(payload.get("ai") or {})
     return ScrapingConfig(
         enabled=bool(scraping.get("enabled")),
         auto_organize=cast(AutoOrganizeMode, auto_organize),
@@ -1934,6 +2016,7 @@ def scraping_config_from_payload(payload: dict[str, object]) -> ScrapingConfig:
         mapped_directory=_optional_path(scraping.get("mapped_directory")),
         scrape_when_missing=scrape_metadata,
         max_scrape_attempt=bool(scraping.get("max_scrape_attempt")),
+        ai_settings=ai if ai.enabled and scraping.get("ai_enabled") else None,
         required_metadata=required_metadata,
         auto_rename=bool(scraping.get("auto_rename")),
         auto_classify=bool(scraping.get("auto_classify")),
@@ -1949,11 +2032,12 @@ def scraping_config_from_payload(payload: dict[str, object]) -> ScrapingConfig:
     )
 
 
-def read_track_metadata(path: Path) -> TrackMetadata:
+def read_track_metadata(path: Path, *, fallback_title: bool = True) -> TrackMetadata:
     from mutagen import File as MutagenFile
+    from mutagen.id3 import ID3
 
     audio = MutagenFile(path, easy=True)
-    title = path.stem
+    title = path.stem if fallback_title else ""
     artist = None
     album = None
     album_artist = None
@@ -1965,9 +2049,13 @@ def read_track_metadata(path: Path) -> TrackMetadata:
     if audio is not None and audio.tags:
         title = _first_tag(audio.tags.get("title")) or title
         artist = _first_tag(audio.tags.get("artist"))
+        if not fallback_title and isinstance(audio.tags.get("artist"), list):
+            artist = ", ".join(str(value) for value in audio.tags["artist"] if value) or None
         album = _first_tag(audio.tags.get("album"))
         album_artist = _first_tag(audio.tags.get("albumartist"))
-        year = _parse_year(_first_tag(audio.tags.get("date")))
+        year = _parse_year(_first_tag(audio.tags.get("date"))) or _parse_year(
+            _first_tag(audio.tags.get("year"))
+        )
         track_number = _parse_track_number(_first_tag(audio.tags.get("tracknumber")))
         lyrics = _first_tag(audio.tags.get("lyrics"))
         musicbrainz_album_id = _first_tag(audio.tags.get("musicbrainz_albumid"))
@@ -1978,6 +2066,23 @@ def read_track_metadata(path: Path) -> TrackMetadata:
         has_cover = raw_audio is not None and _audio_has_embedded_cover(raw_audio)
         if raw_audio is not None:
             extra.update(_read_album_identity_tags(raw_audio))
+            raw_tags = raw_audio.tags
+            if isinstance(raw_tags, ID3) and (
+                not fallback_title or isinstance(getattr(audio, "tags", None), ID3)
+            ):
+                title = _first_frame_text(raw_tags.getall("TIT2")) or title
+                credits = getattr(raw_tags.get("TPE1"), "text", ())
+                artist = ", ".join(str(credit) for credit in credits) or artist
+                album = _first_frame_text(raw_tags.getall("TALB")) or album
+                album_artist = _first_frame_text(raw_tags.getall("TPE2")) or album_artist
+                year = _parse_year(_first_frame_text(raw_tags.getall("TDRC"))) or year
+                raw_track_number = _first_frame_text(raw_tags.getall("TRCK"))
+                track_number = _parse_track_number(raw_track_number) or track_number
+            if raw_tags is not None and not lyrics:
+                if hasattr(raw_tags, "getall"):
+                    lyrics = _first_frame_text(raw_tags.getall("USLT"))
+                else:
+                    lyrics = _first_tag(raw_tags.get("\xa9lyr"))
     except Exception:  # noqa: BLE001
         logger.debug("Embedded cover detection failed: path=%s", path, exc_info=True)
     return TrackMetadata(
@@ -2425,7 +2530,9 @@ def _operation_reason(context: _OperationReasonContext) -> str:
             "copy": "配置指定复制文件",
         }[context.configured_mode]
     ]
-    if context.manual:
+    if context.ai_reason:
+        parts.append(f"AI 刮削：{context.ai_reason}")
+    elif context.manual:
         parts.append("使用手动元数据整理")
     elif context.missing_before:
         parts.append(f"因缺少{_metadata_fields_text(context.missing_before)}触发刮削")
@@ -2489,7 +2596,11 @@ def _metadata_fields_text(fields: tuple[RequiredMetadata, ...]) -> str:
 
 def _metadata_field_text(field: RequiredMetadata) -> str:
     return {
+        "title": "歌名",
         "album": "专辑",
+        "album_artist": "专辑歌手",
+        "year": "年份",
+        "track_number": "音轨",
         "artist": "艺术家",
         "lyrics": "歌词",
         "cover": "封面",
@@ -2604,6 +2715,19 @@ def _copy_file_without_overwrite(source_path: Path, target_path: Path) -> bool:
             target_path.unlink(missing_ok=True)
         raise
     return True
+
+
+def _relink_unmodified_copy(
+    source_file: Path, result: _PathOperationResult,
+) -> _PathOperationResult:
+    try:
+        with tempfile.TemporaryDirectory(dir=result.path.parent) as temp:
+            link = Path(temp) / "track"
+            os.link(source_file, link)
+            os.replace(link, result.path)
+    except OSError:
+        return replace(result, cause="hardlink_failed")
+    return replace(result, operation_type="mapped", cause="hardlink_created")
 
 
 def _copy_to_mapping(
@@ -3086,6 +3210,9 @@ def _metadata_for_matching(
     2. Directory structure inference (`dir_meta`)
     3. Filename parsing (`Artist - Title`)
     """
+    if not metadata.title:
+        inferred = _path_only_metadata_for_matching(source_file, dir_meta)
+        metadata = replace(metadata, title=inferred.title or source_file.stem)
     if _metadata_has_value(metadata, "artist"):
         if _metadata_has_value(metadata, "album"):
             return metadata
@@ -3872,6 +3999,9 @@ def _metadata_candidate_key(metadata: TrackMetadata) -> tuple[object, ...]:
         signature.artist_credit_keys
         or ((_normalize_match_text(metadata.artist),) if metadata.artist else ()),
         _normalize_match_text(metadata.album),
+        _normalize_match_text(metadata.album_artist),
+        metadata.year,
+        metadata.track_number,
         tuple(sorted(signature.strong_variants)),
         signature.collaboration,
         _metadata_has_value(metadata, "lyrics"),
@@ -4136,6 +4266,17 @@ def _missing_metadata_fields(
     return tuple(field for field in fields if not _metadata_has_value(metadata, field))
 
 
+def _changed_metadata_fields(
+    before: TrackMetadata, after: TrackMetadata, fields: tuple[TagField, ...],
+) -> tuple[TagField, ...]:
+    changed: list[TagField] = []
+    for field in fields:
+        key = "has_cover" if field == "cover" else field
+        if getattr(before, key) != getattr(after, key):
+            changed.append(field)
+    return tuple(changed)
+
+
 def _filled_metadata_fields(
     before: TrackMetadata,
     after: TrackMetadata,
@@ -4152,6 +4293,8 @@ def _metadata_has_value(metadata: TrackMetadata, field: RequiredMetadata) -> boo
     if field == "cover":
         return metadata.has_cover or bool(metadata.cover_url and metadata.cover_url.strip())
     value = getattr(metadata, field)
+    if field in {"year", "track_number"}:
+        return isinstance(value, int) and value > 0
     if not isinstance(value, str) or not value.strip():
         return False
     if field not in {"artist", "album"}:

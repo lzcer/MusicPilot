@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { nextTick, onMounted, ref, watchPostEffect } from 'vue'
 import { useWorkspace } from '../workspace'
 import DirectoryPickerField from '../components/DirectoryPickerField.vue'
 
@@ -17,6 +18,10 @@ const {
   databaseImporting,
   activeConfigMenu,
   mediaServerForm,
+  aiForm,
+  aiSaving,
+  saveAiSettings,
+  updateSecret,
   systemForm,
   scrapingModeOptions,
   autoOrganizeOptions,
@@ -49,6 +54,39 @@ const {
   openDatabaseImportStartDialog
 } = useWorkspace()
 
+const scrapingHeading = ref<HTMLElement | null>(null)
+const scrollToScraping = ref(false)
+
+function openScrapingSettings() {
+  settingsTab.value = 'system'
+  scrollToScraping.value = true
+}
+
+onMounted(() => {
+  if (window.location.hash === '#scraping-settings') openScrapingSettings()
+})
+
+watchPostEffect(async () => {
+  if (!scrollToScraping.value) return
+  if (settingsTab.value !== 'system') {
+    scrollToScraping.value = false
+    return
+  }
+  const heading = scrapingHeading.value
+  if (settingsLoading.value || !heading) return
+  // Wait for the tab transition and its scroll restoration before focusing the heading.
+  await nextTick()
+  await new Promise<void>(resolve => {
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+  })
+  const animations = heading.closest('.v-window-item')?.getAnimations() ?? []
+  await Promise.allSettled(animations.map(animation => animation.finished))
+  if (!scrollToScraping.value || !heading.isConnected || settingsTab.value !== 'system') return
+  heading.focus({ preventScroll: true })
+  heading.scrollIntoView({ block: 'start', inline: 'nearest' })
+  scrollToScraping.value = false
+})
+
 async function retrySettings() {
   try {
     await loadSettingsTab(settingsTab.value)
@@ -71,6 +109,7 @@ async function retrySettings() {
       <v-tab value="mediaServers">音乐库</v-tab>
       <v-tab value="notifiers">通知</v-tab>
       <v-tab value="system">系统设置</v-tab>
+      <v-tab value="ai">AI</v-tab>
       <v-tab value="about">关于</v-tab>
     </v-tabs>
 
@@ -422,7 +461,9 @@ async function retrySettings() {
         </v-card>
 
         <v-card class="settings-card mt-4">
-          <v-card-title>刮削设置</v-card-title>
+          <h2 id="scraping-settings" ref="scrapingHeading" class="v-card-title" tabindex="-1">
+            刮削设置
+          </h2>
           <v-card-text>
             <div class="settings-grid">
               <v-switch
@@ -433,6 +474,17 @@ async function retrySettings() {
                 hide-details
                 inset
                 label="开启刮削"
+              />
+              <v-switch
+                v-if="systemForm.ai_enabled"
+                v-model="systemForm.scraping.ai_enabled"
+                class="compact-switch"
+                color="primary"
+                density="compact"
+                persistent-hint
+                hint="AI 检查歌名和勾选的标签。需要改写时，也会尽量补齐缺失的专辑歌手、年份、音轨、歌词和封面。"
+                inset
+                label="AI 刮削"
               />
               <div class="scraping-mode-field">
                 <v-select
@@ -518,7 +570,7 @@ async function retrySettings() {
                     />
                   </template>
                   <div class="settings-help-tip">
-                    勾选的字段是必填项。缺失时也会尝试补齐，无需在上面重复勾选；刮削结束后仍缺少任一必填字段，本次判定失败。「最大尝试」不会放宽这个要求。
+                    歌名始终必填。这里勾选的字段也会在缺失时尝试补齐，无需在上面重复勾选。刮削结束后仍缺少任一必填字段，本次判定失败。
                   </div>
                 </v-tooltip>
               </div>
@@ -756,6 +808,55 @@ async function retrySettings() {
               variant="flat"
             >
               导入数据库
+            </v-btn>
+          </v-card-actions>
+        </v-card>
+      </v-window-item>
+
+      <v-window-item value="ai">
+        <v-card class="settings-card">
+          <v-card-title>API 设置</v-card-title>
+          <v-card-text>
+            <v-switch
+              v-model="aiForm.enabled"
+              class="compact-switch"
+              color="primary"
+              density="compact"
+              hide-details
+              inset
+              label="启用 AI"
+            />
+            <p class="mb-5">
+              启用并保存后，可前往<a href="#scraping-settings" class="text-primary" @click.exact.prevent="openScrapingSettings">刮削设置</a>开启「AI 刮削」。
+            </p>
+            <div class="settings-grid">
+              <v-text-field
+                v-model.trim="aiForm.base_url"
+                label="API 地址"
+                type="url"
+                placeholder="https://api.openai.com/v1"
+                hint="填写兼容 OpenAI Chat Completions 的 API 基础地址。"
+                persistent-hint
+              />
+              <v-text-field
+                v-model.trim="aiForm.model"
+                label="模型名称"
+                hint="填写服务商提供的模型 ID，模型需支持工具调用。"
+                persistent-hint
+              />
+              <v-text-field
+                :model-value="aiForm.api_key"
+                label="API Key"
+                type="password"
+                autocomplete="new-password"
+                @update:model-value="aiForm.api_key = updateSecret(aiForm.api_key, $event)"
+              />
+            </div>
+          </v-card-text>
+          <v-card-actions>
+            <v-spacer />
+            <v-btn color="primary" variant="flat" :loading="aiSaving" @click="saveAiSettings">
+              保存 AI 设置
             </v-btn>
           </v-card-actions>
         </v-card>

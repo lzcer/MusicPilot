@@ -591,7 +591,15 @@ export type PageResponse<T> = {
   page_size: number
 }
 
+export type AiSettings = {
+  enabled: boolean
+  base_url: string
+  model: string
+  api_key: string
+}
+
 export type SystemSettings = {
+  ai_enabled: boolean
   proxy: {
     host: string
     port: number
@@ -607,6 +615,7 @@ export type SystemSettings = {
     mode: 'source' | 'mapped' | 'copy'
     source_directory: string
     mapped_directory: string
+    ai_enabled: boolean
     scrape_when_missing: Array<'album' | 'artist' | 'lyrics' | 'cover'>
     max_scrape_attempt: boolean
     required_metadata: Array<'album' | 'artist' | 'lyrics' | 'cover'>

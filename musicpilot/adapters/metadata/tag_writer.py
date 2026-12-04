@@ -1,11 +1,21 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import logging
+import os
+import shutil
+import tempfile
+from dataclasses import replace
 from pathlib import Path
 
 import httpx
 
+from musicpilot.core.scrape_review import TagField
+from musicpilot.core.scraping import read_track_metadata
 from musicpilot.ports.metadata import AlbumIdentity, TrackMetadata
+
+logger = logging.getLogger("musicpilot.metadata.scraping")
 
 
 class MutagenTagWriter:
@@ -14,8 +24,21 @@ class MutagenTagWriter:
         path: Path,
         metadata: TrackMetadata,
         album_identity: AlbumIdentity | None = None,
-    ) -> None:
-        cover = await _fetch_cover(metadata.cover_url)
+        *,
+        fields: tuple[TagField, ...] | None = None,
+        optional_fields: tuple[TagField, ...] = (),
+        trigger_fields: tuple[TagField, ...] | None = None,
+    ) -> TrackMetadata | None:
+        cover = None
+        if fields is None or "cover" in fields:
+            cover = await _fetch_cover(metadata.cover_url)
+        if fields is not None:
+            if "cover" in fields and cover is None and "cover" not in optional_fields:
+                raise ValueError("未能取得待写入的封面")
+            return await asyncio.to_thread(
+                _replace_selected_tags, path, metadata, fields, cover, optional_fields,
+                fields if trigger_fields is None else trigger_fields,
+            )
         await asyncio.to_thread(
             _write_tags_sync,
             path,
@@ -23,6 +46,89 @@ class MutagenTagWriter:
             cover,
             album_identity,
         )
+        return None
+
+
+def _replace_selected_tags(
+    path: Path, metadata: TrackMetadata, fields: tuple[TagField, ...],
+    cover: tuple[bytes, str] | None,
+    optional_fields: tuple[TagField, ...],
+    trigger_fields: tuple[TagField, ...],
+) -> TrackMetadata:
+    target = path.resolve(strict=True)
+    with tempfile.NamedTemporaryFile(dir=target.parent, suffix=".tmp", delete=False) as temp:
+        staged = Path(temp.name)
+    try:
+        shutil.copy2(target, staged)
+        _write_selected_tags(staged, metadata, fields, cover, optional_fields)
+        actual = read_track_metadata(staged, fallback_title=False)
+        result = replace(metadata, has_cover=actual.has_cover)
+        saved_trigger = False
+        for field in fields:
+            if field == "cover":
+                valid = actual.has_cover
+            else:
+                valid = getattr(actual, field) == getattr(metadata, field)
+            if valid:
+                if field in trigger_fields:
+                    saved_trigger = True
+                continue
+            if field not in optional_fields:
+                raise ValueError(f"音频未能保存标签字段：{field}")
+            logger.warning("未能补齐可选标签：文件=%s，字段=%s", path, field)
+            key = "cover_url" if field == "cover" else field
+            result = replace(result, **{key: getattr(actual, key)})
+        if not saved_trigger:
+            return read_track_metadata(target, fallback_title=False)
+        os.replace(staged, target)
+        return result
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def _write_selected_tags(
+    path: Path, metadata: TrackMetadata, fields: tuple[TagField, ...],
+    cover: tuple[bytes, str] | None,
+    optional_fields: tuple[TagField, ...],
+) -> None:
+    from mutagen import File as MutagenFile
+    from mutagen.id3 import ID3, TALB, TDRC, TIT2, TPE1, TPE2, TRCK
+
+    easy_keys = {"album_artist": "albumartist", "year": "date", "track_number": "tracknumber"}
+    frames = {
+        "title": TIT2, "artist": TPE1, "album": TALB, "album_artist": TPE2,
+        "year": TDRC, "track_number": TRCK,
+    }
+    text_fields = [field for field in fields if field in frames]
+    if text_fields:
+        audio = MutagenFile(path, easy=True)
+        if audio is None:
+            raise ValueError("无法打开音频标签")
+        try:
+            if audio.tags is None:
+                audio.add_tags()
+            for field in text_fields:
+                value = str(getattr(metadata, field))
+                values = (
+                    [name.strip() for name in value.split(",") if name.strip()]
+                    if field == "artist" else [value]
+                )
+                if isinstance(audio.tags, ID3):
+                    frame = frames[field]
+                    audio.tags.setall(frame.__name__, [frame(encoding=3, text=values)])
+                else:
+                    try:
+                        audio[easy_keys.get(field, field)] = values
+                    except (KeyError, ValueError):
+                        if field not in optional_fields:
+                            raise
+            audio.save()
+        finally:
+            _close_audio(audio)
+    if "lyrics" in fields and metadata.lyrics:
+        _write_lyrics_sync(path, metadata.lyrics)
+    if cover is not None:
+        _write_cover_sync(path, *cover)
 
 
 def _write_tags_sync(
@@ -204,28 +310,36 @@ async def _fetch_cover(cover_url: str | None) -> tuple[bytes, str] | None:
 
 def _write_cover_sync(path: Path, cover_data: bytes, mime: str) -> None:
     from mutagen import File as MutagenFile
+    from mutagen.aiff import AIFF
     from mutagen.flac import FLAC, Picture
     from mutagen.id3 import APIC
     from mutagen.mp3 import MP3
     from mutagen.mp4 import MP4, MP4Cover
+    from mutagen.oggopus import OggOpus
+    from mutagen.oggvorbis import OggVorbis
+    from mutagen.wave import WAVE
 
     audio = MutagenFile(path)
     if audio is None:
         return
     try:
-        if isinstance(audio, MP3):
+        if isinstance(audio, MP3 | WAVE | AIFF):
             if audio.tags is None:
                 audio.add_tags()
             audio.tags.delall("APIC")
             audio.tags.add(APIC(encoding=3, mime=mime, type=3, desc="Cover", data=cover_data))
-        elif isinstance(audio, FLAC):
+        elif isinstance(audio, FLAC | OggOpus | OggVorbis):
             picture = Picture()
             picture.type = 3
             picture.mime = mime
             picture.desc = "Cover"
             picture.data = cover_data
-            audio.clear_pictures()
-            audio.add_picture(picture)
+            if isinstance(audio, FLAC):
+                audio.clear_pictures()
+                audio.add_picture(picture)
+            else:
+                encoded = base64.b64encode(picture.write()).decode("ascii")
+                audio["METADATA_BLOCK_PICTURE"] = [encoded]
         elif isinstance(audio, MP4):
             if mime not in {"image/jpeg", "image/png"}:
                 return
@@ -238,18 +352,20 @@ def _write_cover_sync(path: Path, cover_data: bytes, mime: str) -> None:
 
 def _write_lyrics_sync(path: Path, lyrics: str) -> None:
     from mutagen import File as MutagenFile
+    from mutagen.aiff import AIFF
     from mutagen.flac import FLAC
     from mutagen.id3 import USLT
     from mutagen.mp3 import MP3
     from mutagen.mp4 import MP4
     from mutagen.oggopus import OggOpus
     from mutagen.oggvorbis import OggVorbis
+    from mutagen.wave import WAVE
 
     audio = MutagenFile(path)
     if audio is None:
         return
     try:
-        if isinstance(audio, MP3):
+        if isinstance(audio, MP3 | WAVE | AIFF):
             if audio.tags is None:
                 audio.add_tags()
             audio.tags.delall("USLT")

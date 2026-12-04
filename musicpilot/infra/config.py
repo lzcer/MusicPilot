@@ -32,6 +32,9 @@ class Settings(BaseSettings):
     navidrome_token: str | None = None
     musicbrainz_user_agent: str = "MusicPilot/0.1.0 (https://github.com/selfhosted/musicpilot)"
     write_audio_tags: bool = True
+    ai_base_url: str = "https://api.openai.com/v1"
+    ai_model: str = ""
+    ai_api_key: str = Field(default="", repr=False)
     telegram_bot_token: str | None = None
     telegram_chat_ids: str = ""
     subscriptions_enabled: bool = True

@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import logging
 import random
 from collections.abc import AsyncIterator, Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import TypeVar
 from uuid import uuid1
@@ -16,6 +17,7 @@ from musicpilot.ports.metadata import TrackMetadata
 
 _OPENCC_T2S = OpenCC("t2s")
 _RESOURCE_ORDER = ("qmusic", "netease", "migu", "kuwo")
+logger = logging.getLogger(__name__)
 T = TypeVar("T")
 
 
@@ -28,6 +30,8 @@ class _SourceSong:
     album: str
     album_img: str | None = None
     year: str | None = None
+    album_artist: str | None = None
+    track_number: int | None = None
 
 
 class MultiSourceMusicProvider:
@@ -147,6 +151,8 @@ class MultiSourceMusicProvider:
         matched = _matched_songs(title, artist or "", songs, limit)
         if not matched:
             return ()
+        if resource == "netease":
+            matched = await self._netease_track_details(matched)
         results = []
         for song in matched:
             lyrics = await self._fetch_lyric(song)
@@ -253,13 +259,14 @@ class MultiSourceMusicProvider:
                     song_id=str(item.get("mid") or file_info.get("media_mid") or ""),
                     name=str(item.get("title") or ""),
                     artist=",".join(str(singer.get("name") or "") for singer in singers),
-                    album=str(album.get("title") or "未分类专辑"),
+                    album=str(album.get("title") or ""),
                     album_img=(
                         f"http://y.qq.com/music/photo_new/T002R300x300M000{album_mid}.jpg"
                         if album_mid
                         else None
                     ),
                     year=str(item.get("time_public") or ""),
+                    track_number=_positive_int(item.get("index_album")),
                 )
             )
         return tuple(item for item in results if item.song_id and item.name)
@@ -319,9 +326,46 @@ class MultiSourceMusicProvider:
                     album=str(album.get("name") or ""),
                     album_img=_optional_string(album.get("picUrl")),
                     year=_timestamp_year_text(album.get("publishTime")),
+                    track_number=_positive_int(song.get("no")),
                 )
             )
         return tuple(item for item in results if item.song_id and item.name)
+
+    async def _netease_track_details(
+        self, songs: tuple[_SourceSong, ...],
+    ) -> tuple[_SourceSong, ...]:
+        try:
+            response = await self._client.get(
+                "https://music.163.com/api/song/detail",
+                params={"ids": "[" + ",".join(song.song_id for song in songs) + "]"},
+                headers={"Referer": "https://music.163.com/"},
+            )
+            response.raise_for_status()
+            details = {
+                str(row["id"]): row for row in response.json().get("songs") or []
+                if isinstance(row, dict) and row.get("id")
+            }
+        except (httpx.HTTPError, ValueError, AttributeError):
+            logger.debug("NetEase track details unavailable", exc_info=True)
+            return songs
+        enriched = []
+        for song in songs:
+            detail = details.get(song.song_id, {})
+            album = detail.get("album")
+            if not isinstance(album, dict):
+                album = {}
+            artists = album.get("artists") or [album.get("artist")]
+            credits = [
+                a["name"] for a in artists if isinstance(a, dict) and isinstance(a.get("name"), str)
+            ]
+            enriched.append(replace(
+                song,
+                album_artist=", ".join(credits) or song.album_artist,
+                track_number=_positive_int(detail.get("no")) or song.track_number,
+                year=_timestamp_year_text(album.get("publishTime")) or song.year,
+                album_img=album.get("picUrl") or song.album_img,
+            ))
+        return tuple(enriched)
 
     async def _fetch_netease_lyric(self, song_id: str) -> str | None:
         response = await self._client.get(
@@ -531,11 +575,21 @@ def _song_metadata(song: _SourceSong, lyrics: str | None) -> TrackMetadata:
         title=song.name,
         artist=song.artist or None,
         album=song.album or None,
+        album_artist=song.album_artist,
+        track_number=song.track_number,
         year=_parse_year(song.year),
         lyrics=lyrics,
         cover_url=song.album_img,
         extra={"source": song.source, "source_id": song.song_id},
     )
+
+
+def _positive_int(value: object) -> int | None:
+    try:
+        number = int(str(value))
+    except ValueError:
+        return None
+    return number if number > 0 else None
 
 
 def _parse_year(value: str | None) -> int | None:
@@ -557,6 +611,8 @@ def _timestamp_year_text(value: object) -> str:
     try:
         timestamp = int(str(value)) / 1000
     except (TypeError, ValueError):
+        return ""
+    if timestamp == 0:
         return ""
     try:
         return str(datetime.fromtimestamp(timestamp, UTC).year)

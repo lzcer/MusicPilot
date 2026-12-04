@@ -37,6 +37,7 @@ import type {
   PlaylistTrack,
   PlaylistLibrarySyncBinding,
   PlaylistLibrarySyncForm,
+  AiSettings,
   SystemSettings,
   DirectoryMonitorStatus,
   AboutInfo,
@@ -747,7 +748,11 @@ export function createWorkspaceState(actions: WorkspaceActions) {
     redirect_uri: 'http://127.0.0.1:8000/api/integrations/spotify/callback'
   })
 
+  const aiForm = ref<AiSettings>({ enabled: false, base_url: '', model: '', api_key: '' })
+  const aiSaving = ref(false)
+
   const systemForm = ref<SystemSettings>({
+    ai_enabled: false,
     proxy: {
       host: '',
       port: 0,
@@ -765,6 +770,7 @@ export function createWorkspaceState(actions: WorkspaceActions) {
       mapped_directory: '',
       scrape_when_missing: [],
       max_scrape_attempt: false,
+      ai_enabled: false,
       required_metadata: [],
       auto_rename: false,
       auto_classify: false,
@@ -1537,6 +1543,8 @@ export function createWorkspaceState(actions: WorkspaceActions) {
     secretMask,
     notifierForm,
     musicPlatformForm,
+    aiForm,
+    aiSaving,
     systemForm,
     scrapingModeOptions,
     autoOrganizeOptions,

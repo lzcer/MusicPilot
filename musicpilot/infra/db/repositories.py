@@ -50,6 +50,7 @@ DEFAULT_SYSTEM_SETTINGS: dict[str, Any] = {
     "discovery": {"lastfm_api_key": ""},
     "scraping": {
         "max_scrape_attempt": False,
+        "ai_enabled": False,
         "auto_organize": "downloader",
         "directory_monitor_mode": "native",
         "directory_monitor_poll_interval_seconds": 60,
@@ -582,8 +583,19 @@ class SqlAlchemyMediaRepository:
 
     async def get_system_settings(self) -> dict[str, Any]:
         async with self.database.session() as session:
-            row = await session.get(SystemSetting, "runtime")
-            return _merge_system_settings_defaults(row.value if row is not None else {})
+            rows = await session.scalars(
+                select(SystemSetting).where(SystemSetting.key.in_(("runtime", "ai")))
+            )
+            sections = {row.key: row.value for row in rows}
+            result = _merge_system_settings_defaults(sections.get("runtime"))
+            if "ai" in sections:
+                result["ai"] = sections["ai"]
+            return result
+
+    async def save_ai_settings(self, payload: dict[str, Any]) -> None:
+        async with self.database.session() as session:
+            await session.merge(SystemSetting(key="ai", value=payload))
+            await session.commit()
 
     async def update_system_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
         async with self.database.session() as session:
@@ -593,10 +605,10 @@ class SqlAlchemyMediaRepository:
                 session.add(row)
             current = dict(row.value or {})
             current.update(payload)
+            current.pop("ai", None)
             row.value = current
             await session.commit()
-            await session.refresh(row)
-            return _merge_system_settings_defaults(row.value)
+        return await self.get_system_settings()
 
     async def get_music_library_sync_recovery(self) -> bool:
         try:
