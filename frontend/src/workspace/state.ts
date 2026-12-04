@@ -113,6 +113,7 @@ export function createWorkspaceState(actions: WorkspaceActions) {
   const searchStats = ref({ raw_count: 0, filtered_count: 0 })
 
   const searchProgress = ref({
+    stage: '',
     completed_sites: 0,
     total_sites: 0,
     active_keywords: [] as string[]
@@ -779,6 +780,7 @@ export function createWorkspaceState(actions: WorkspaceActions) {
       track_version_control: false
     },
     search: {
+      ai_enabled: false,
       exclude_keywords: '整轨|整軌|WAV|wav',
       minimum_seeders: 1,
       metadata_concurrency: 3
@@ -1043,9 +1045,10 @@ export function createWorkspaceState(actions: WorkspaceActions) {
   })
 
   const torrentSearchConditionText = computed(() => {
-    const active = searchProgress.value.active_keywords.length
-      ? searchProgress.value.active_keywords.join(' / ')
-      : '等待结果'
+    const { stage, active_keywords } = searchProgress.value
+    const keywords = active_keywords.join(' / ')
+    if (stage) return keywords ? `${stage} · ${keywords}` : stage
+    const active = keywords || '等待结果'
     if (!searchProgress.value.total_sites) return `搜索中：${active}`
     const siteText = `站点 ${searchProgress.value.completed_sites}/${searchProgress.value.total_sites}`
     return `${siteText} · 搜索中：${active}`

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import re
@@ -58,6 +59,7 @@ DEFAULT_SYSTEM_SETTINGS: dict[str, Any] = {
         "track_version_control": False,
     },
     "search": {
+        "ai_enabled": False,
         "exclude_keywords": DEFAULT_SEARCH_EXCLUDE_KEYWORDS,
         "minimum_seeders": 1,
         "metadata_concurrency": 3,
@@ -121,6 +123,7 @@ def _log_slow_db_operation(operation: str, started_at: float, **fields: Any) -> 
 class SqlAlchemyMediaRepository:
     def __init__(self, database: Database) -> None:
         self.database = database
+        self._settings_lock = asyncio.Lock()
 
     async def get_album_identity_anchor_by_location(
         self,
@@ -597,14 +600,20 @@ class SqlAlchemyMediaRepository:
             await session.merge(SystemSetting(key="ai", value=payload))
             await session.commit()
 
-    async def update_system_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
-        async with self.database.session() as session:
+    async def update_system_settings(
+        self, payload: dict[str, Any], *, merge_sections: bool = False
+    ) -> dict[str, Any]:
+        async with self._settings_lock, self.database.session() as session:
             row = await session.get(SystemSetting, "runtime")
             if row is None:
                 row = SystemSetting(key="runtime", value={})
                 session.add(row)
             current = dict(row.value or {})
-            current.update(payload)
+            for key, value in payload.items():
+                if merge_sections and isinstance(value, dict):
+                    current[key] = {**(current.get(key) or {}), **value}
+                else:
+                    current[key] = value
             current.pop("ai", None)
             row.value = current
             await session.commit()

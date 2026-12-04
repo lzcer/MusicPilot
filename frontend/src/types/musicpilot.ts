@@ -98,6 +98,8 @@ export type MetadataSiteSearchStreamPayload = {
   keywords?: string[]
   total_sites?: number
   completed_sites?: number
+  stage?: string
+  fallback_notice?: string
   active_keywords?: string[]
   raw_count?: number
   filtered_count?: number
@@ -626,6 +628,7 @@ export type SystemSettings = {
     track_version_control: boolean
   }
   search: {
+    ai_enabled: boolean
     exclude_keywords: string
     minimum_seeders: number
     metadata_concurrency: number

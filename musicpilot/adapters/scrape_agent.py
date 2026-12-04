@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, replace
 from functools import cached_property
@@ -9,10 +8,10 @@ from typing import Any, Literal
 from langchain.agents import create_agent
 from langchain.agents.structured_output import ToolStrategy
 from langchain_openai import ChatOpenAI
-from openai import APIConnectionError, APIStatusError
 from opencc import OpenCC
 from pydantic import BaseModel, Field, SecretStr
 
+from musicpilot.adapters.ai_model import chat_model, invoke
 from musicpilot.core.scrape_review import ScrapeReview, TagField, required_tag_fields
 from musicpilot.ports.metadata import TrackMetadata
 
@@ -82,16 +81,7 @@ class ScrapeAgent:
 
     @cached_property
     def _chat(self) -> ChatOpenAI:
-        if not self.model.strip() or not self.api_key.get_secret_value().strip():
-            raise ValueError("请在设置的 AI 标签页配置模型名称和 API Key")
-        return ChatOpenAI(
-            model=self.model,
-            base_url=self.base_url,
-            api_key=self.api_key,
-            timeout=60,
-            max_retries=1,
-            use_responses_api=False,
-        )
+        return chat_model(self.model, self.base_url, self.api_key)
 
     @cached_property
     def _assessor(self) -> Any:
@@ -119,7 +109,7 @@ class ScrapeAgent:
             "selected_fields": selected,
             "required_fields": required,
         }
-        assessment: TagAssessment = await _invoke(self._assessor, evidence)
+        assessment: TagAssessment = await invoke(self._assessor, evidence)
         fields = set(selected).union(required)
         missing = {field for field in fields if not _tag_value(tags, field)}
         if assessment.action == "use_existing" and not missing:
@@ -146,7 +136,7 @@ class ScrapeAgent:
                 for m in candidates
             ],
         }
-        final: FinalTags = await _invoke(self._finalizer, inputs)
+        final: FinalTags = await invoke(self._finalizer, inputs)
         index = final.candidate_index
         if final.action == "use_existing" and not missing.intersection(required):
             return ScrapeReview(tags, (), final.reason, len(candidates))
@@ -212,18 +202,3 @@ def _tag_value(metadata: TrackMetadata, field: TagField) -> str | int | None:
         return metadata.cover_url or metadata.has_cover
     value: str | int | None = getattr(metadata, field)
     return value.strip() if isinstance(value, str) else value
-
-
-async def _invoke(agent: Any, payload: dict[str, Any]) -> Any:
-    try:
-        state = await agent.ainvoke(
-            {"messages": [{"role": "user", "content": json.dumps(payload, ensure_ascii=False)}]},
-            config={"recursion_limit": 6},
-        )
-    except APIStatusError as exc:
-        raise ValueError(f"AI 模型请求失败（HTTP {exc.status_code}），请检查模型配置") from None
-    except APIConnectionError:
-        raise ValueError("无法连接 AI 模型服务，请检查地址和网络") from None
-    if "structured_response" not in state:
-        raise ValueError("AI 未返回结构化的刮削结果，请使用支持工具调用的模型")
-    return state["structured_response"]

@@ -97,6 +97,7 @@ from musicpilot.adapters.music_platforms.spotify import (
     token_expiry,
 )
 from musicpilot.adapters.scrape_agent import ScrapeAgent
+from musicpilot.adapters.search_agent import SearchAgent
 from musicpilot.core.artist import (
     ArtistService,
     artist_identity_candidates,
@@ -154,6 +155,7 @@ from musicpilot.core.track_variants import (
 from musicpilot.infra.api.schemas import (
     AboutResponse,
     AddArtistAliasRequest,
+    AiFeatureSettings,
     ArtistAliasResponse,
     ArtistBuildStatusResponse,
     ArtistListItemResponse,
@@ -557,6 +559,9 @@ class MetadataSiteSearchTask:
         self.media = media
         self.keywords = keywords
         self.total_sites = total_sites
+        self.stage = ""
+        self.fallback_notice = ""
+        self.on_stage: Callable[[str], Awaitable[None]] | None = None
         self.completed_sites = 0
         self.raw_count = 0
         self.filtered_count = 0
@@ -585,6 +590,8 @@ class MetadataSiteSearchTask:
             "keywords": self.keywords,
             "total_sites": self.total_sites,
             "completed_sites": self.completed_sites,
+            "stage": self.stage,
+            "fallback_notice": self.fallback_notice,
             "active_keywords": sorted(self._active_keywords),
             "raw_count": self.raw_count,
             "filtered_count": self.filtered_count,
@@ -593,6 +600,29 @@ class MetadataSiteSearchTask:
             "raw_results": self.raw_results,
             "results": self.results,
         }
+
+    async def events(self) -> AsyncIterator[tuple[str, dict[str, Any]]]:
+        queue = await self.subscribe()
+        try:
+            snapshot = self.snapshot()
+            yield "snapshot", snapshot
+            if snapshot["done"]:
+                yield "done", snapshot
+                return
+            while True:
+                event, payload = await queue.get()
+                yield event, payload
+                if event == "done":
+                    return
+        finally:
+            await self.unsubscribe(queue)
+
+    async def set_stage(self, stage: str) -> None:
+        self.stage = stage
+        await self.publish("progress", self.snapshot())
+        if self.on_stage:
+            summary = f"{stage}（已找到 {self.raw_count} 个）" if self.raw_count else stage
+            await self.on_stage(summary)
 
     async def keyword_started(self, keyword: str) -> None:
         async with self._lock:
@@ -1347,7 +1377,12 @@ class AppState:
             tag_writer=MutagenTagWriter(),
             artist_service=self.artist_service,
         )
-        self.metadata_mcp = MetadataMcp(self.scraper.search_metadata_candidates)
+        self.metadata_mcp = MetadataMcp(
+            self.scraper.search_metadata_candidates,
+            lambda result: _preview_torrent_files(
+                self, TorrentFileListRequest(source=result.source, download_url=result.download_url)
+            ),
+        )
 
         @lru_cache(maxsize=1)
         def reviewer_for(ai: AiSettings) -> ReviewFile:
@@ -1477,7 +1512,18 @@ class AppState:
     async def search_telegram_torrents(
         self,
         media: MediaCandidateResponse,
+        progress: Callable[[str], Awaitable[None]] | None = None,
     ) -> list[SearchResult]:
+        agent = await _search_agent_for(self, media)
+        if agent:
+            task = MetadataSiteSearchTask(
+                media=media, keywords=_metadata_search_keywords(media),
+                total_sites=len(self.indexers),
+            )
+            task.on_stage = progress
+            await _run_metadata_site_search_stream(self, task, list(self.indexers), 200, agent)
+            return [_search_result_from_payload(row) for row in task.results]
+
         keywords = _metadata_search_keywords(media)
         exclude = await _get_exclude_keywords(self)
         minimum_seeders = await _get_minimum_seeders(self)
@@ -2785,6 +2831,16 @@ def create_app() -> FastAPI:
             if not selected_ids or str(getattr(indexer.config, "site_id", "")) in selected_ids
         ]
         keywords = _metadata_search_keywords(payload.media)
+        agent = await _search_agent_for(state, payload.media)
+        if agent:
+            task = MetadataSiteSearchTask(
+                media=payload.media, keywords=keywords, total_sites=len(indexers)
+            )
+            await _run_metadata_site_search_stream(state, task, indexers, payload.limit, agent)
+            return MetadataSiteSearchResponse(
+                raw_count=task.raw_count, filtered_count=task.filtered_count,
+                results=[SearchResultResponse.model_validate(row) for row in task.results],
+            )
         exclude = await _get_exclude_keywords(state)
         minimum_seeders = await _get_minimum_seeders(state)
         for indexer in indexers:
@@ -2828,6 +2884,7 @@ def create_app() -> FastAPI:
     async def start_metadata_site_search_stream(
         payload: MetadataSiteSearchRequest,
     ) -> dict[str, Any]:
+        agent = await _search_agent_for(state, payload.media)
         current = state.metadata_site_search_task
         worker = state.metadata_site_search_worker
         if current is not None and not current.done and worker is not None and not worker.done():
@@ -2845,9 +2902,10 @@ def create_app() -> FastAPI:
             keywords=keywords,
             total_sites=len(indexers),
         )
+        task.stage = "搜索种子" if agent else ""
         state.metadata_site_search_task = task
         state.metadata_site_search_worker = asyncio.create_task(
-            _run_metadata_site_search_stream(state, task, indexers, payload.limit),
+            _run_metadata_site_search_stream(state, task, indexers, payload.limit, agent),
             name="musicpilot-metadata-site-search",
         )
         state.add_log(
@@ -2866,25 +2924,15 @@ def create_app() -> FastAPI:
                 yield _sse("done", {"done": True, "results": []})
                 return
 
-            yield _sse("snapshot", task.snapshot())
-            if task.done:
-                yield _sse("done", task.snapshot())
-                return
-
-            queue = await task.subscribe()
-            try:
-                while True:
-                    event, payload = await queue.get()
-                    yield _sse(event, payload)
-                    if event == "done":
-                        break
-            finally:
-                await task.unsubscribe(queue)
+            async for event, payload in task.events():
+                yield _sse(event, payload)
 
         return StreamingResponse(events(), media_type="text/event-stream")
 
     @app.get("/api/search/stream")
-    async def search_stream(query: str, limit: int = 20) -> StreamingResponse:
+    async def search_stream(
+        query: str, limit: int = 20, artist: str | None = None,
+    ) -> StreamingResponse:
         async def events() -> AsyncIterator[str]:
             if not state.indexers:
                 state.add_log(
@@ -2893,6 +2941,35 @@ def create_app() -> FastAPI:
                     "WARNING",
                 )
                 yield _sse("done", {"count": 0})
+                return
+
+            media = MediaCandidateResponse(
+                title=query, artist=artist, source="manual", external_id=""
+            )
+            agent = await _search_agent_for(state, media)
+            if agent:
+                task = MetadataSiteSearchTask(
+                    media=media, keywords=_metadata_search_keywords(media),
+                    total_sites=len(state.indexers),
+                )
+                task.stage = "搜索种子"
+                worker = asyncio.create_task(
+                    _run_metadata_site_search_stream(
+                        state, task, list(state.indexers), limit, agent
+                    )
+                )
+                try:
+                    async for event, payload in task.events():
+                        if event in {"snapshot", "progress"}:
+                            yield _sse("progress", payload)
+                        elif event == "site_done":
+                            for item in payload["results"]:
+                                yield _sse("result", item)
+                        elif event == "done":
+                            yield _sse("done", {**payload, "count": len(payload["results"])})
+                finally:
+                    worker.cancel()
+                    await asyncio.gather(worker, return_exceptions=True)
                 return
 
             state.add_log("search", f"Search started: {query}")
@@ -2942,41 +3019,7 @@ def create_app() -> FastAPI:
 
     @app.post("/api/search/torrent-files", response_model=list[TorrentFileResponse])
     async def search_torrent_files(payload: TorrentFileListRequest) -> list[TorrentFileResponse]:
-        download_url = payload.download_url.strip()
-        if download_url.lower().startswith("magnet:"):
-            raise HTTPException(status_code=422, detail="磁力链接暂不支持预览文件列表。")
-
-        try:
-            site = await _match_torrent_site(state, payload.model_dump(), [])
-            if site is None:
-                raise HTTPException(status_code=422, detail="找不到该种子对应的已启用站点。")
-            indexer = _find_indexer(state, site.id)
-            base_url = indexer.api_base_url if isinstance(indexer, MTeamCrawler) else site.base_url
-            if not _matches_torrent_origin(download_url, base_url):
-                raise HTTPException(status_code=422, detail="种子地址与站点配置不匹配。")
-            torrent_data = await _download_torrent_for_site(
-                state,
-                download_url,
-                site,
-                proxy_url=await _resolve_proxy_for_site(state, site),
-                same_origin_only=True,
-            )
-        except (ValueError, httpx.InvalidURL) as exc:
-            raise HTTPException(status_code=422, detail="种子地址无效。") from exc
-        except httpx.HTTPStatusError as exc:
-            raise HTTPException(
-                status_code=502,
-                detail=f"站点未能返回种子文件（HTTP {exc.response.status_code}）。",
-            ) from exc
-        except httpx.RequestError as exc:
-            raise HTTPException(status_code=502, detail="连接站点失败或超时，请重试。") from exc
-        except RuntimeError as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
-
-        try:
-            files = _torrent_preview_files(torrent_data)
-        except (ValueError, RecursionError) as exc:
-            raise HTTPException(status_code=422, detail="无法解析种子中的文件列表。") from exc
+        files = await _preview_torrent_files(state, payload)
         if not files:
             raise HTTPException(status_code=422, detail="种子中没有可读取的文件条目。")
         return files
@@ -3185,6 +3228,15 @@ def create_app() -> FastAPI:
             await state.repository.save_ai_settings(payload.model_dump())
             return _masked_ai_settings(payload)
 
+    @app.patch("/api/settings/ai/features", response_model=AiFeatureSettings)
+    async def save_ai_features(payload: AiFeatureSettings) -> AiFeatureSettings:
+        await state.repository.update_system_settings(
+            {"scraping": {"ai_enabled": payload.scraping},
+             "search": {"ai_enabled": payload.search}},
+            merge_sections=True,
+        )
+        return payload
+
     @app.get(
         "/api/settings/directory-monitor/status",
         response_model=DirectoryMonitorStatusResponse,
@@ -3264,6 +3316,10 @@ def create_app() -> FastAPI:
         previous_settings = await state.repository.get_system_settings()
         previous_scraping_config = scraping_config_from_payload(previous_settings)
         requested_payload = payload.model_dump()
+        if "ai_enabled" not in payload.search.model_fields_set:
+            requested_payload["search"]["ai_enabled"] = bool(
+                (previous_settings.get("search") or {}).get("ai_enabled")
+            )
         previous_discovery = previous_settings.get("discovery")
         requested_discovery = requested_payload.get("discovery")
         previous_lastfm_api_key = (
@@ -6116,7 +6172,9 @@ async def _execute_playlist_download(
         candidate_count = 0
         seen: set[tuple[str, str]] = set()
         for media in await _playlist_media_candidates(state, track):
-            async for site_name, results in _iter_metadata_download_results_by_site(state, media):
+            async for site_name, results in _iter_metadata_download_results_by_site(
+                state, media, track
+            ):
                 candidates = [result for result in results if result.identity_key not in seen]
                 seen.update(result.identity_key for result in candidates)
                 candidate_count += len(candidates)
@@ -6212,10 +6270,16 @@ async def _playlist_media_candidates(
 async def _iter_metadata_download_results_by_site(
     state: AppState,
     media: MediaCandidateResponse,
+    track: PlaylistTrack,
 ) -> AsyncIterator[tuple[str, list[SearchResult]]]:
     keywords = _metadata_search_keywords(media)
     if not keywords:
         return
+    agent = await _search_agent_for(state, media)
+    if agent:
+        agent.target["playlist_track"] = {
+            "title": track.title, "artist": track.artist, "album": track.album,
+        }
     exclude = await _get_exclude_keywords(state)
     minimum_seeders = await _get_minimum_seeders(state)
     for indexer in state.indexers:
@@ -6232,13 +6296,19 @@ async def _iter_metadata_download_results_by_site(
         deduped = _filter_by_minimum_seeders(
             _filter_by_exclude_keywords(_dedupe_results(results), exclude), minimum_seeders
         )
-        filtered = await _filter_by_artist_with_aliases(state, deduped, media.artist)
-        ranked = sorted(filtered, key=lambda item: item.seeders, reverse=True)
+        if agent:
+            ranked = await agent.candidates(deduped, select=True)
+            state.add_log(
+                "playlist", f"AI 选种：{site_name}，按顺序尝试 {len(ranked)} 个候选"
+            )
+        else:
+            filtered = await _filter_by_artist_with_aliases(state, deduped, media.artist)
+            ranked = sorted(filtered, key=lambda item: item.seeders, reverse=True)
         state.add_log(
             "search",
             "Playlist site search completed: "
             f"media={_media_candidate_log_text(media)}, site={site_name}, raw={len(results)}, "
-            f"artist_filtered={len(filtered)}",
+            f"candidates={len(ranked)}",
         )
         if ranked:
             yield site_name, ranked
@@ -8576,6 +8646,46 @@ def _torrent_v1_files(info: dict[bytes, Any]) -> list[TorrentFileResponse]:
     return items
 
 
+async def _preview_torrent_files(
+    state: AppState, payload: TorrentFileListRequest,
+) -> list[TorrentFileResponse]:
+    download_url = payload.download_url.strip()
+    if download_url.lower().startswith("magnet:"):
+        raise HTTPException(status_code=422, detail="磁力链接暂不支持预览文件列表。")
+
+    try:
+        site = await _match_torrent_site(state, payload.model_dump(), [])
+        if site is None:
+            raise HTTPException(status_code=422, detail="找不到该种子对应的已启用站点。")
+        indexer = _find_indexer(state, site.id)
+        base_url = indexer.api_base_url if isinstance(indexer, MTeamCrawler) else site.base_url
+        if not _matches_torrent_origin(download_url, base_url):
+            raise HTTPException(status_code=422, detail="种子地址与站点配置不匹配。")
+        torrent_data = await _download_torrent_for_site(
+            state,
+            download_url,
+            site,
+            proxy_url=await _resolve_proxy_for_site(state, site),
+            same_origin_only=True,
+        )
+    except (ValueError, httpx.InvalidURL) as exc:
+        raise HTTPException(status_code=422, detail="种子地址无效。") from exc
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"站点未能返回种子文件（HTTP {exc.response.status_code}）。",
+        ) from exc
+    except httpx.RequestError as exc:
+        raise HTTPException(status_code=502, detail="连接站点失败或超时，请重试。") from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    try:
+        return _torrent_preview_files(torrent_data)
+    except (ValueError, RecursionError) as exc:
+        raise HTTPException(status_code=422, detail="无法解析种子中的文件列表。") from exc
+
+
 def _torrent_preview_files(torrent_data: bytes) -> list[TorrentFileResponse]:
     info = _torrent_info(torrent_data)
     if info is None:
@@ -8688,16 +8798,89 @@ def _bdecode_at(data: bytes, offset: int) -> tuple[object, int]:
     raise ValueError("Invalid bencode token.")
 
 
+async def _search_agent_for(state: AppState, media: MediaCandidateResponse) -> SearchAgent | None:
+    saved = await state.repository.get_system_settings()
+    preferences = saved.get("search") or {}
+    if not (preferences.get("ai_enabled") and (saved.get("ai") or {}).get("enabled")):
+        return None
+    aliases = []
+    for artist in split_artist_credit(media.artist or ""):
+        aliases.extend(await state.artist_service.get_aliases(artist))
+    target = {
+        "title": media.title, "artist": media.artist, "artist_aliases": aliases,
+        "albums": media.albums or ([media.album] if media.album else []),
+        "release_date": media.release_date,
+    }
+    return SearchAgent(
+        AiSettings.model_validate(saved["ai"]), state.metadata_mcp, target,
+        {"exclude_keywords": preferences.get("exclude_keywords"),
+         "minimum_seeders": preferences.get("minimum_seeders"),
+         "track_version_control": bool((saved.get("scraping") or {}).get("track_version_control"))},
+    )
+
+
+async def _run_ai_site_search(
+    state: AppState, task: MetadataSiteSearchTask, indexers: list[object], limit: int,
+    agent: SearchAgent,
+) -> None:
+    await task.set_stage("搜索种子")
+
+    sites = await asyncio.gather(*(
+        _collect_search_site_results(state, task, indexer, limit) for indexer in indexers
+    ))
+    exclude = await _get_exclude_keywords(state)
+    minimum = await _get_minimum_seeders(state)
+
+    async def review_site(site: str, raw: list[SearchResult], errors: list[str]) -> None:
+        eligible = _filter_by_minimum_seeders(_filter_by_exclude_keywords(raw, exclude), minimum)
+
+        async def publish_batch(items: list[SearchResult]) -> None:
+            await task.site_progress(
+                site=site, raw_count=len(raw), filtered_count=len(items[:limit]),
+                results=[_search_result_response(item) for item in items[:limit]], errors=errors,
+            )
+
+        if not eligible:
+            filtered = []
+        elif task.fallback_notice:
+            filtered = await _filter_by_artist_with_aliases(state, eligible, task.media.artist)
+        else:
+            if task.stage != "AI 过滤":
+                await task.set_stage("AI 过滤")
+            try:
+                filtered = await agent.candidates(eligible, on_batch=publish_batch)
+            except Exception as exc:
+                task.fallback_notice = "AI 过滤失败，已改用普通搜索规则"
+                state.add_log(
+                    "search", f"{task.fallback_notice}（{type(exc).__name__}）", "WARNING"
+                )
+                await task.set_stage(task.fallback_notice)
+                filtered = await _filter_by_artist_with_aliases(state, eligible, task.media.artist)
+        ranked = sorted(filtered, key=lambda item: item.seeders, reverse=True)[:limit]
+        await task.site_done(
+            site=site, raw_count=len(raw), filtered_count=len(ranked),
+            raw_results=[_search_result_response(item) for item in raw],
+            results=[_search_result_response(item) for item in ranked], errors=errors,
+        )
+
+    for site, raw, errors in sites:
+        await review_site(site, raw, errors)
+
+
 async def _run_metadata_site_search_stream(
     state: AppState,
     task: MetadataSiteSearchTask,
     indexers: list[object],
     limit: int,
+    agent: SearchAgent | None = None,
 ) -> None:
     if not indexers:
         await task.finish()
         return
     try:
+        if agent:
+            await _run_ai_site_search(state, task, indexers, limit, agent)
+            return
         await asyncio.gather(
             *(
                 _run_metadata_site_search_for_indexer(state, task, indexer, limit)
@@ -8715,6 +8898,36 @@ async def _run_metadata_site_search_stream(
         )
 
 
+async def _collect_search_site_results(
+    state: AppState, task: MetadataSiteSearchTask, indexer: object, limit: int,
+    on_results: Callable[[list[SearchResult], list[str]], Awaitable[None]] | None = None,
+) -> tuple[str, list[SearchResult], list[str]]:
+    site = str(getattr(indexer, "name", "unknown"))
+    semaphore = asyncio.Semaphore(max(1, int(getattr(indexer.config, "max_concurrency", 1))))
+    found: list[SearchResult] = []
+    errors: list[str] = []
+
+    async def search_term(term: str) -> None:
+        async with semaphore:
+            await task.keyword_started(term)
+            try:
+                _, items = await _search_indexer(state, indexer, term, limit)
+                found.extend(items)
+            except Exception as exc:
+                errors.append(f"{term}: {exc}")
+            finally:
+                await task.keyword_finished(term)
+            if on_results:
+                await on_results(found, errors)
+            else:
+                await task.site_progress(
+                    site=site, raw_count=len(found), filtered_count=0, results=[], errors=errors
+                )
+
+    await asyncio.gather(*(search_term(term) for term in task.keywords))
+    return site, _dedupe_results(found), errors
+
+
 async def _run_metadata_site_search_for_indexer(
     state: AppState,
     task: MetadataSiteSearchTask,
@@ -8725,24 +8938,7 @@ async def _run_metadata_site_search_for_indexer(
     try:
         exclude = await _get_exclude_keywords(state)
         minimum_seeders = await _get_minimum_seeders(state)
-        keywords = task.keywords
-        if not keywords:
-            await task.site_done(
-                site=site_name,
-                raw_count=0,
-                filtered_count=0,
-                raw_results=[],
-                results=[],
-                errors=[],
-            )
-            return
-
-        max_concurrency = max(1, int(getattr(indexer.config, "max_concurrency", 1)))
-        semaphore = asyncio.Semaphore(max_concurrency)
-        raw_results: list[SearchResult] = []
-        errors: list[str] = []
-
-        async def publish_site_progress() -> None:
+        async def publish_site_progress(raw_results: list[SearchResult], errors: list[str]) -> None:
             merged = _filter_by_minimum_seeders(
                 _filter_by_exclude_keywords(_dedupe_results(raw_results), exclude),
                 minimum_seeders,
@@ -8757,34 +8953,20 @@ async def _run_metadata_site_search_for_indexer(
                 errors=errors,
             )
 
-        async def search_keyword(keyword: str) -> None:
-            async with semaphore:
-                await task.keyword_started(keyword)
-                try:
-                    _source, results = await _search_indexer(state, indexer, keyword, limit)
-                except Exception as exc:  # noqa: BLE001
-                    errors.append(f"{keyword}: {exc}")
-                else:
-                    raw_results.extend(results)
-                finally:
-                    try:
-                        await publish_site_progress()
-                    finally:
-                        await task.keyword_finished(keyword)
-
-        await asyncio.gather(*(search_keyword(keyword) for keyword in keywords))
+        _, raw_results, errors = await _collect_search_site_results(
+            state, task, indexer, limit, publish_site_progress
+        )
         merged = _filter_by_minimum_seeders(
-            _filter_by_exclude_keywords(_dedupe_results(raw_results), exclude),
+            _filter_by_exclude_keywords(raw_results, exclude),
             minimum_seeders,
         )
         filtered = await _filter_by_artist_with_aliases(state, merged, task.media.artist)
         ranked = sorted(filtered, key=lambda item: item.seeders, reverse=True)[:limit]
-        deduped_raw_results = _dedupe_results(raw_results)
         await task.site_done(
             site=site_name,
-            raw_count=len(deduped_raw_results),
+            raw_count=len(raw_results),
             filtered_count=len(filtered),
-            raw_results=[_search_result_response(item) for item in deduped_raw_results],
+            raw_results=[_search_result_response(item) for item in raw_results],
             results=[_search_result_response(item) for item in ranked],
             errors=errors,
         )

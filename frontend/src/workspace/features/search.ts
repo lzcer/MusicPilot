@@ -241,14 +241,23 @@ export function createSearchActions(state: WorkspaceState, actions: WorkspaceAct
     searchSiteFilter.value = ''
     searchPage.value = 1
     searchStats.value = { raw_count: 0, filtered_count: 0 }
-    searchProgress.value = { completed_sites: 0, total_sites: 0, active_keywords: [] }
+    searchProgress.value = { stage: '', completed_sites: 0, total_sites: 0, active_keywords: [] }
     torrentSearchLoading.value = true
     const params = new URLSearchParams({ query: searchText.value.trim(), limit: '100' })
+    const artist = searchArtist.value.trim()
+    if (artist) params.set('artist', artist)
     const stream = new EventSource(`/api/search/stream?${params.toString()}`, {
       withCredentials: true
     })
 
+    let hasSnapshots = false
+    stream.addEventListener('progress', (event) => {
+      hasSnapshots = true
+      const payload = JSON.parse((event as MessageEvent).data) as MetadataSiteSearchStreamPayload
+      applyMetadataSearchSnapshot({ ...payload, media: undefined })
+    })
     stream.addEventListener('result', (event) => {
+      if (hasSnapshots) return
       const result = JSON.parse((event as MessageEvent).data) as SearchResult
       searchResults.value.push(result)
       searchStats.value = {
@@ -263,10 +272,9 @@ export function createSearchActions(state: WorkspaceState, actions: WorkspaceAct
     })
 
     stream.addEventListener('done', (event) => {
-      const payload = JSON.parse((event as MessageEvent).data) as {
-        raw_count?: number
-        raw_results?: SearchResult[]
-      }
+      const payload = JSON.parse((event as MessageEvent).data) as MetadataSiteSearchStreamPayload
+      if (hasSnapshots) applyMetadataSearchSnapshot({ ...payload, media: undefined })
+      if (payload.fallback_notice) actions.notify(payload.fallback_notice, 'warning')
       rawSearchResults.value = payload.raw_results ?? []
       searchStats.value = {
         raw_count: payload.raw_count ?? rawSearchResults.value.length,
@@ -306,7 +314,7 @@ export function createSearchActions(state: WorkspaceState, actions: WorkspaceAct
     searchSiteFilter.value = ''
     searchPage.value = 1
     searchStats.value = { raw_count: 0, filtered_count: 0 }
-    searchProgress.value = { completed_sites: 0, total_sites: 0, active_keywords: [] }
+    searchProgress.value = { stage: '', completed_sites: 0, total_sites: 0, active_keywords: [] }
     selectedMedia.value = {
       title,
       artist: null,
@@ -363,7 +371,7 @@ export function createSearchActions(state: WorkspaceState, actions: WorkspaceAct
     searchSiteFilter.value = ''
     searchPage.value = 1
     searchStats.value = { raw_count: 0, filtered_count: 0 }
-    searchProgress.value = { completed_sites: 0, total_sites: 0, active_keywords: [] }
+    searchProgress.value = { stage: '', completed_sites: 0, total_sites: 0, active_keywords: [] }
     selectedMedia.value = {
       title: item.name,
       artist: item.artist_name || null,
@@ -394,7 +402,7 @@ export function createSearchActions(state: WorkspaceState, actions: WorkspaceAct
     searchSiteFilter.value = ''
     searchPage.value = 1
     searchStats.value = { raw_count: 0, filtered_count: 0 }
-    searchProgress.value = { completed_sites: 0, total_sites: siteIds.length, active_keywords: [] }
+    searchProgress.value = { stage: '', completed_sites: 0, total_sites: siteIds.length, active_keywords: [] }
     try {
       const snapshot = await api<MetadataSiteSearchStreamPayload>(
         '/api/search/by-metadata/stream/start',
@@ -449,6 +457,7 @@ export function createSearchActions(state: WorkspaceState, actions: WorkspaceAct
       torrentSearchLoading.value = false
       metadataSearchStream.value?.close()
       metadataSearchStream.value = undefined
+      if (notifyCompletion && payload.fallback_notice) actions.notify(payload.fallback_notice, 'warning')
       if (notifyCompletion && !searchResults.value.length && (payload.raw_count ?? 0) > 0) {
         actions.notify('未找到资源', 'warning')
       }
@@ -467,6 +476,7 @@ export function createSearchActions(state: WorkspaceState, actions: WorkspaceAct
       filtered_count: payload.filtered_count ?? 0
     }
     searchProgress.value = {
+      stage: payload.stage ?? '',
       completed_sites: payload.completed_sites ?? 0,
       total_sites: payload.total_sites ?? 0,
       active_keywords: payload.active_keywords ?? []

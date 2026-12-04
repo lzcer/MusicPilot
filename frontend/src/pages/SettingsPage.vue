@@ -21,6 +21,7 @@ const {
   aiForm,
   aiSaving,
   saveAiSettings,
+  saveAiFeatures,
   updateSecret,
   systemForm,
   scrapingModeOptions,
@@ -746,6 +747,16 @@ async function retrySettings() {
           <v-card-title>搜索设置</v-card-title>
           <v-card-text>
             <div class="settings-grid">
+              <v-switch
+                v-if="systemForm.ai_enabled"
+                v-model="systemForm.search.ai_enabled"
+                class="compact-switch"
+                color="primary"
+                density="compact"
+                hide-details
+                inset
+                label="AI 搜索及选种"
+              />
               <v-textarea
                 v-model="systemForm.search.exclude_keywords"
                 label="排除关键词"
@@ -826,9 +837,6 @@ async function retrySettings() {
               inset
               label="启用 AI"
             />
-            <p class="mb-5">
-              启用并保存后，可前往<a href="#scraping-settings" class="text-primary" @click.exact.prevent="openScrapingSettings">刮削设置</a>开启「AI 刮削」。
-            </p>
             <div class="settings-grid">
               <v-text-field
                 v-model.trim="aiForm.base_url"
@@ -857,6 +865,38 @@ async function retrySettings() {
             <v-spacer />
             <v-btn color="primary" variant="flat" :loading="aiSaving" @click="saveAiSettings">
               保存 AI 设置
+            </v-btn>
+          </v-card-actions>
+        </v-card>
+
+        <v-card v-if="systemForm.ai_enabled" class="settings-card mt-4">
+          <v-card-title>AI 功能</v-card-title>
+          <v-card-text>
+            <div class="settings-grid">
+              <v-switch
+                v-model="systemForm.scraping.ai_enabled"
+                class="compact-switch"
+                color="primary"
+                density="compact"
+                hide-details
+                inset
+                label="AI 刮削"
+              />
+              <v-switch
+                v-model="systemForm.search.ai_enabled"
+                class="compact-switch"
+                color="primary"
+                density="compact"
+                hide-details
+                inset
+                label="AI 搜索及选种"
+              />
+            </div>
+          </v-card-text>
+          <v-card-actions>
+            <v-spacer />
+            <v-btn color="primary" variant="flat" :loading="aiSaving" @click="saveAiFeatures">
+              保存 AI 功能
             </v-btn>
           </v-card-actions>
         </v-card>

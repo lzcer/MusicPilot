@@ -618,7 +618,10 @@ export function createSettingsActions(state: WorkspaceState, actions: WorkspaceA
   }
 
   async function loadAiSettings() {
-    applyAiSettings(await api<AiSettings>('/api/settings/ai'))
+    await Promise.all([
+      api<AiSettings>('/api/settings/ai').then(applyAiSettings),
+      loadSettingsTab('system')
+    ])
   }
 
   async function saveAiSettings() {
@@ -631,6 +634,24 @@ export function createSettingsActions(state: WorkspaceState, actions: WorkspaceA
       actions.notify('AI 设置已保存')
     } catch (error) {
       actions.notify(error instanceof Error ? error.message : 'AI 设置保存失败', 'error')
+    } finally {
+      aiSaving.value = false
+    }
+  }
+
+  async function saveAiFeatures() {
+    aiSaving.value = true
+    try {
+      await api('/api/settings/ai/features', {
+        method: 'PATCH',
+        body: JSON.stringify({
+          scraping: systemForm.value.scraping.ai_enabled,
+          search: systemForm.value.search.ai_enabled
+        })
+      })
+      actions.notify('AI 功能已保存')
+    } catch (error) {
+      actions.notify(error instanceof Error ? error.message : 'AI 功能保存失败', 'error')
     } finally {
       aiSaving.value = false
     }
@@ -966,6 +987,7 @@ export function createSettingsActions(state: WorkspaceState, actions: WorkspaceA
     updateAutoOrganize,
     saveSystemSettings,
     saveAiSettings,
+    saveAiFeatures,
     retryNativeDirectoryMonitor,
     useDirectoryMonitorPolling,
     switchToDownloaderMonitor,

@@ -35,7 +35,8 @@ TELEGRAM_NOTIFICATION_MAX_ATTEMPTS = 3
 TELEGRAM_NOTIFICATION_MAX_RETRY_DELAY_SECONDS = 30.0
 
 MediaSearch = Callable[[str, str | None], Awaitable[list[MediaCandidateResponse]]]
-TorrentSearch = Callable[[MediaCandidateResponse], Awaitable[list[SearchResult]]]
+SearchProgress = Callable[[str], Awaitable[None]]
+TorrentSearch = Callable[[MediaCandidateResponse, SearchProgress], Awaitable[list[SearchResult]]]
 DownloadSubmitter = Callable[[SearchResult, MediaCandidateResponse], Awaitable[DownloadResponse]]
 
 
@@ -725,21 +726,28 @@ class TelegramBotAdapter:
         session.stage = "searching_torrents"
         logger.info("Telegram torrent search started: chat=%s", _chat_log_label(message))
         await message.edit_reply_markup(reply_markup=None)
-        await message.answer("种子搜索中...")
+        progress_message = await message.answer("种子搜索中...")
+
+        async def progress(stage: str) -> None:
+            try:
+                await progress_message.edit_text(stage)
+            except Exception:
+                logger.warning("Telegram search progress update failed")
+
         try:
-            torrents = await self.search_torrents(selected)
+            torrents = await self.search_torrents(selected, progress)
         except Exception as exc:  # noqa: BLE001
             logger.exception("Telegram torrent search failed")
             session.stage = "media"
             session_id = self._session_messages[(session.chat_id, session.message_id)]
             await self._render_media(message, session_id, session)
-            await message.answer(f"种子搜索失败：{escape(_error_text(exc))}", parse_mode="HTML")
+            await progress_message.edit_text(f"种子搜索失败：{escape(_error_text(exc))}", parse_mode="HTML")
             return
         if not torrents:
             session.stage = "media"
             session_id = self._session_messages[(session.chat_id, session.message_id)]
             await self._render_media(message, session_id, session)
-            await message.answer("没有找到可下载的种子，请选择其他媒体信息。")
+            await progress_message.edit_text("没有找到可下载的种子，请选择其他媒体信息。")
             logger.info(
                 "Telegram torrent search completed: chat=%s, results=0",
                 _chat_log_label(message),
@@ -749,8 +757,8 @@ class TelegramBotAdapter:
         session.stage = "torrent"
         session.page = 0
         session_id = self._session_messages[(session.chat_id, session.message_id)]
-        torrent_message = await self._send_torrents(message, session_id, session)
-        self._move_session(session_id, session, torrent_message)
+        await self._render_torrents(progress_message, session_id, session)
+        self._move_session(session_id, session, progress_message)
         logger.info(
             "Telegram torrent search completed: chat=%s, results=%d",
             _chat_log_label(message),
@@ -831,13 +839,6 @@ class TelegramBotAdapter:
         text = self._torrent_result_text(session)
         await message.edit_text(
             text,
-            parse_mode="HTML",
-            reply_markup=self._torrent_keyboard(session_id, session, len(session.torrents)),
-        )
-
-    async def _send_torrents(self, message: Any, session_id: str, session: _Interaction) -> Any:
-        return await message.answer(
-            self._torrent_result_text(session),
             parse_mode="HTML",
             reply_markup=self._torrent_keyboard(session_id, session, len(session.torrents)),
         )
