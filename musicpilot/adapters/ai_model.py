@@ -13,10 +13,14 @@ from urllib.parse import urlsplit
 
 from langchain.agents.middleware import AgentMiddleware, AgentState, ModelRequest, ModelResponse
 from langchain_openai import ChatOpenAI
-from openai import APIConnectionError, APIStatusError, RateLimitError
+from openai import APIConnectionError, APIStatusError, APITimeoutError, RateLimitError
 from pydantic import SecretStr
 
 _RATE_LIMIT_RETRIES = 3
+_AI_CONNECT_TIMEOUT_SECONDS = 15.0
+_AI_READ_TIMEOUT_SECONDS = 300.0
+_AI_WRITE_TIMEOUT_SECONDS = 60.0
+_AI_POOL_TIMEOUT_SECONDS = 60.0
 
 
 def _retry_after(exc: APIStatusError, default: float) -> float:
@@ -149,7 +153,12 @@ def chat_model(model: str, base_url: str, api_key: SecretStr) -> ChatOpenAI:
         model=model,
         base_url=base_url,
         api_key=api_key,
-        timeout=60,
+        timeout=(
+            _AI_CONNECT_TIMEOUT_SECONDS,
+            _AI_READ_TIMEOUT_SECONDS,
+            _AI_WRITE_TIMEOUT_SECONDS,
+            _AI_POOL_TIMEOUT_SECONDS,
+        ),
         max_retries=0,
         use_responses_api=False,
     )
@@ -190,6 +199,10 @@ async def invoke(
                 f"AI 模型请求失败（HTTP {exc.status_code}，{_service_error_category(exc)}）"
             ) from None
         raise ValueError(f"AI 模型请求失败（HTTP {exc.status_code}），请检查模型配置") from None
+    except APITimeoutError:
+        raise ValueError(
+            "AI 请求超时，可能是整批音轨较多或模型处理较慢，请稍后重试"
+        ) from None
     except APIConnectionError:
         raise ValueError("无法连接 AI 模型服务，请检查地址和网络") from None
     if "structured_response" not in state:

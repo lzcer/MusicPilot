@@ -1161,6 +1161,21 @@ class TorrentProcessingExecutor:
                     )
                     if failed:
                         await _sync_playlist_tracks_for_download_task(self.state, failed)
+                        try:
+                            await _send_event_notifications(
+                                self.state,
+                                "download_failure",
+                                failed,
+                                failure_detail=str(exc),
+                                failure_file_count=len(items),
+                            )
+                        except Exception as notify_exc:  # noqa: BLE001
+                            self.state.add_log(
+                                "notify",
+                                f"种子 AI 刮削失败通知发送异常：任务={failed.name}，"
+                                f"异常={notify_exc}",
+                                "WARNING",
+                            )
                 raise
         tasks = [_reviewed_file_organize_task(record, item.id, paths[item.id]) for item in items
                  if (item.raw_payload or {}).get("ai_review")
@@ -13935,6 +13950,9 @@ async def _send_event_notifications(
     event_name: str,
     task: TorrentRecord | None,
     library_summary: DownloadLibraryNotificationSummary | None = None,
+    *,
+    failure_detail: str | None = None,
+    failure_file_count: int | None = None,
 ) -> None:
     if task is None:
         return
@@ -13945,13 +13963,17 @@ async def _send_event_notifications(
         for item in channels
         if item.enabled
         and (
-            (event_name == "download" and item.enable_download_notify)
+            (event_name in {"download", "download_failure"} and item.enable_download_notify)
             or (event_name == "library" and item.enable_library_notify)
         )
     ]
     if not enabled:
         return
-    title = "MusicPilot 已提交下载" if event_name == "download" else "MusicPilot 媒体库已刷新"
+    title = {
+        "download": "MusicPilot 已提交下载",
+        "download_failure": "MusicPilot 种子 AI 刮削失败",
+        "library": "MusicPilot 媒体库已刷新",
+    }[event_name]
     system_settings = await state.repository.get_system_settings()
     notifiers: list[tuple[str, bool, str, TelegramHttpNotifier]] = []
     for item in enabled:
@@ -13980,6 +14002,12 @@ async def _send_event_notifications(
         return
     if event_name == "download":
         text = _download_notification_body(task)
+    elif event_name == "download_failure":
+        text = _download_failure_notification_body(
+            task,
+            detail=failure_detail,
+            file_count=failure_file_count,
+        )
     else:
         if library_summary is None:
             library_summary = await _saved_download_library_notification_summary(state, task)
@@ -13991,7 +14019,11 @@ async def _send_event_notifications(
         return_exceptions=True,
     )
     elapsed_ms = (time.perf_counter() - send_started_at) * 1000
-    event_label = "下载提交" if event_name == "download" else "媒体库刷新"
+    event_label = {
+        "download": "下载提交",
+        "download_failure": "种子 AI 刮削失败",
+        "library": "媒体库刷新",
+    }[event_name]
     for (channel_name, use_proxy, bot_token, _), result in zip(
         notifiers,
         results,
@@ -14100,6 +14132,25 @@ def _download_notification_body(task: TorrentRecord) -> str:
             _notification_line("站点", task.source or resource.get("source")),
             _notification_line("促销信息", resource.get("promotion")),
             _notification_line("发布时间", resource.get("published_at")),
+        ]
+    )
+
+
+def _download_failure_notification_body(
+    task: TorrentRecord,
+    *,
+    detail: str | None,
+    file_count: int | None,
+) -> str:
+    return "\n".join(
+        [
+            _notification_line("种子名称", task.name),
+            _notification_line(
+                "音轨数量",
+                f"{file_count} 首" if file_count is not None else None,
+            ),
+            _notification_line("失败原因", detail),
+            "请前往下载管理重试“种子 AI 刮削”。",
         ]
     )
 
