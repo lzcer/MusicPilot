@@ -13563,6 +13563,25 @@ async def _scraping_source_files_for_task(
     state: AppState,
     task: TorrentRecord,
 ) -> tuple[Path, ...] | None:
+    stored_source_files = _stored_torrent_source_files(task)
+    if stored_source_files:
+        existing_source_files = tuple(
+            path for path in stored_source_files if path.is_file()
+        )
+        if len(existing_source_files) == len(stored_source_files):
+            state.add_log(
+                "metadata",
+                "Scraping source files resolved from stored torrent manifest for "
+                f"{task.name}: files={len(existing_source_files)}",
+            )
+            return existing_source_files
+        state.add_log(
+            "metadata",
+            "Stored torrent manifest contains missing source files for "
+            f"{task.name}: found={len(existing_source_files)}, "
+            f"expected={len(stored_source_files)}",
+            "WARNING",
+        )
     if state.downloader is None:
         await state.reload_downloader()
     if state.downloader is None:
@@ -13610,6 +13629,19 @@ async def _scraping_source_files_for_task(
     raise ScrapingSourceDirectoryNotFound(
         _scraping_source_directory_not_found_message(task, status, downloader_config)
     )
+
+
+def _stored_torrent_source_files(task: TorrentRecord) -> tuple[Path, ...]:
+    payload = task.payload if isinstance(task.payload, dict) else {}
+    raw_files = payload.get("ai_torrent_files")
+    if not isinstance(raw_files, dict):
+        return ()
+    paths = [
+        Path(str(path)).expanduser()
+        for path in raw_files.values()
+        if isinstance(path, str) and path.strip() and _is_audio_file(Path(path))
+    ]
+    return tuple(sorted(_dedupe_paths(paths), key=lambda path: path.as_posix().casefold()))
 
 
 async def _cached_metadata_for_task_source_files(
