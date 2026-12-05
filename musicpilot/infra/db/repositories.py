@@ -142,10 +142,15 @@ def _library_refresh_retryable_torrent_record() -> ColumnElement[bool]:
         TorrentRecordItem.torrent_record_id == TorrentRecord.id,
     ).exists()
     return and_(
-        TorrentRecord.status == "failed",
+        or_(
+            TorrentRecord.status == "source_directory_not_found",
+            and_(
+                TorrentRecord.status == "failed",
+                has_item,
+                ~non_terminal_item,
+            ),
+        ),
         TorrentRecord.payload["ai_torrent_review_failed"].as_boolean().is_not(True),
-        has_item,
-        ~non_terminal_item,
         ~active_processing,
     )
 

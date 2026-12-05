@@ -1,4 +1,4 @@
-from musicpilot.infra.api.app import _match_status_by_name
+from musicpilot.infra.api.app import _match_status_by_name, _stored_torrent_source_files
 from musicpilot.infra.db.models import TorrentRecord
 from musicpilot.ports.downloader import DownloadState, DownloadStatus
 
@@ -18,3 +18,15 @@ def test_match_status_when_qb_name_is_shorter_than_resource_title() -> None:
     )
 
     assert _match_status_by_name((status,), task) == status
+
+
+def test_stored_torrent_source_files_preserve_completed_paths(tmp_path) -> None:
+    first = tmp_path / "G.E.M.邓紫棋" / "02.flac"
+    second = tmp_path / "G.E.M.邓紫棋" / "01.flac"
+    task = TorrentRecord(
+        name="G E M -2019.09 [FLAC]",
+        download_url="",
+        payload={"ai_torrent_files": {"1": str(first), "2": str(second)}},
+    )
+
+    assert _stored_torrent_source_files(task) == (second, first)

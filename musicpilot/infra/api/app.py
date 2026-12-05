@@ -12649,6 +12649,17 @@ async def _refresh_library_for_task(
     *,
     use_scrape_task_manager: bool = True,
 ) -> None:
+    payload = task.payload if isinstance(task.payload, dict) else {}
+    if not payload.get("scraping_completed"):
+        await _finalize_download_refresh_if_ready_direct(
+            state,
+            task.id,
+            _download_task_generation(task),
+            force_scan=True,
+        )
+        latest = await state.repository.get_download_task(task.id)
+        if latest is None or latest.status in {"library_refreshed", "library_refresh_skipped"}:
+            return
     await _wait_for_download_item_scrapes(state, task.id, task.name)
     if task.status != "refreshing_library":
         refreshing = await state.repository.update_download_task(
@@ -13329,6 +13340,8 @@ async def _finalize_download_refresh_if_ready_direct(
     state: AppState,
     task_id: int,
     task_generation: str,
+    *,
+    force_scan: bool = False,
 ) -> None:
     task = await state.repository.get_download_task(task_id)
     if (
@@ -13368,7 +13381,7 @@ async def _finalize_download_refresh_if_ready_direct(
         )
         for item in items
     )
-    if not notification.succeeded:
+    if not notification.succeeded and not force_scan:
         state.add_log(
             "library",
             f"Library refresh skipped for {task.name}: no files transferred.",
@@ -13563,6 +13576,25 @@ async def _scraping_source_files_for_task(
     state: AppState,
     task: TorrentRecord,
 ) -> tuple[Path, ...] | None:
+    stored_source_files = _stored_torrent_source_files(task)
+    if stored_source_files:
+        existing_source_files = tuple(
+            path for path in stored_source_files if path.is_file()
+        )
+        if len(existing_source_files) == len(stored_source_files):
+            state.add_log(
+                "metadata",
+                "Scraping source files resolved from stored torrent manifest for "
+                f"{task.name}: files={len(existing_source_files)}",
+            )
+            return existing_source_files
+        state.add_log(
+            "metadata",
+            "Stored torrent manifest contains missing source files for "
+            f"{task.name}: found={len(existing_source_files)}, "
+            f"expected={len(stored_source_files)}",
+            "WARNING",
+        )
     if state.downloader is None:
         await state.reload_downloader()
     if state.downloader is None:
@@ -13610,6 +13642,19 @@ async def _scraping_source_files_for_task(
     raise ScrapingSourceDirectoryNotFound(
         _scraping_source_directory_not_found_message(task, status, downloader_config)
     )
+
+
+def _stored_torrent_source_files(task: TorrentRecord) -> tuple[Path, ...]:
+    payload = task.payload if isinstance(task.payload, dict) else {}
+    raw_files = payload.get("ai_torrent_files")
+    if not isinstance(raw_files, dict):
+        return ()
+    paths = [
+        Path(str(path)).expanduser()
+        for path in raw_files.values()
+        if isinstance(path, str) and path.strip() and _is_audio_file(Path(path))
+    ]
+    return tuple(sorted(_dedupe_paths(paths), key=lambda path: path.as_posix().casefold()))
 
 
 async def _cached_metadata_for_task_source_files(
