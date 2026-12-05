@@ -423,6 +423,14 @@ class DownloadLibraryNotificationSummary:
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
+class PlaylistDownloadNotificationSummary:
+    torrent_count: int = 0
+    size_bytes: int | None = None
+    song_count: int = 0
+    playlist_added_count: int = 0
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
 class PlaylistLibraryReconcileResult:
     playlist_id: str | None
     song_ids: tuple[str, ...]
@@ -6213,8 +6221,61 @@ async def _metadata_concurrency(state: AppState) -> int:
 
 
 async def _update_playlist_download_completion(state: AppState, playlist_id: int) -> None:
-    if await state.repository.finish_playlist_download_if_idle(playlist_id):
-        state.add_log("playlist", f"Playlist download finished: playlist_id={playlist_id}")
+    playlist = await state.repository.get_playlist(playlist_id)
+    if playlist is None or playlist.status != "downloading":
+        return
+    if not await state.repository.finish_playlist_download_if_idle(playlist_id):
+        return
+    notification_task = asyncio.create_task(
+        _send_playlist_download_completion_notification(state, playlist, playlist_id),
+        name="musicpilot-playlist-download-notification",
+    )
+    state._background_tasks.add(notification_task)
+    notification_task.add_done_callback(state._background_tasks.discard)
+
+
+async def _send_playlist_download_completion_notification(
+    state: AppState,
+    playlist: Playlist,
+    playlist_id: int,
+) -> None:
+    await asyncio.sleep(0)
+    library_sync_tasks = tuple(
+        task
+        for task in state._background_tasks
+        if task is not asyncio.current_task()
+        and not task.done()
+        and task.get_name() == "musicpilot-music-library-sync-after-refresh"
+    )
+    if library_sync_tasks:
+        await asyncio.gather(*library_sync_tasks, return_exceptions=True)
+    try:
+        summary = await _playlist_download_notification_summary(
+            state,
+            playlist_id,
+            playlist.last_download_started_at,
+        )
+        await _send_event_notifications(
+            state,
+            "playlist",
+            None,
+            playlist_summary=summary,
+            playlist_name=playlist.name,
+        )
+    except Exception as exc:  # noqa: BLE001
+        state.add_log(
+            "notify",
+            f"歌单下载完成汇总或通知发送异常：歌单={playlist.name}，异常={exc}",
+            "WARNING",
+        )
+        return
+    state.add_log(
+        "playlist",
+        "Playlist download finished: "
+        f"playlist_id={playlist_id}, torrents={summary.torrent_count}, "
+        f"size_bytes={summary.size_bytes or 0}, songs={summary.song_count}, "
+        f"added={summary.playlist_added_count}",
+    )
 
 
 async def _check_and_download_playlist_track(
@@ -13953,8 +14014,10 @@ async def _send_event_notifications(
     *,
     failure_detail: str | None = None,
     failure_file_count: int | None = None,
+    playlist_summary: PlaylistDownloadNotificationSummary | None = None,
+    playlist_name: str | None = None,
 ) -> None:
-    if task is None:
+    if task is None and event_name != "playlist":
         return
     await state.reload_notifiers()
     channels = await state.repository.list_notifiers()
@@ -13963,7 +14026,8 @@ async def _send_event_notifications(
         for item in channels
         if item.enabled
         and (
-            (event_name in {"download", "download_failure"} and item.enable_download_notify)
+            (event_name in {"download", "download_failure", "playlist"}
+             and item.enable_download_notify)
             or (event_name == "library" and item.enable_library_notify)
         )
     ]
@@ -13973,6 +14037,7 @@ async def _send_event_notifications(
         "download": "MusicPilot 已提交下载",
         "download_failure": "MusicPilot 种子 AI 刮削失败",
         "library": "MusicPilot 媒体库已刷新",
+        "playlist": "MusicPilot 歌单下载完成",
     }[event_name]
     system_settings = await state.repository.get_system_settings()
     notifiers: list[tuple[str, bool, str, TelegramHttpNotifier]] = []
@@ -14001,17 +14066,24 @@ async def _send_event_notifications(
     if not notifiers:
         return
     if event_name == "download":
+        assert task is not None
         text = _download_notification_body(task)
     elif event_name == "download_failure":
+        assert task is not None
         text = _download_failure_notification_body(
             task,
             detail=failure_detail,
             file_count=failure_file_count,
         )
-    else:
+    elif event_name == "library":
+        assert task is not None
         if library_summary is None:
             library_summary = await _saved_download_library_notification_summary(state, task)
         text = _library_notification_body(task, library_summary)
+    else:
+        if playlist_summary is None:
+            return
+        text = _playlist_download_notification_body(playlist_name, playlist_summary)
     event = NotifyEvent(title=title, text=text)
     send_started_at = time.perf_counter()
     results = await asyncio.gather(
@@ -14023,7 +14095,9 @@ async def _send_event_notifications(
         "download": "下载提交",
         "download_failure": "种子 AI 刮削失败",
         "library": "媒体库刷新",
+        "playlist": "歌单下载完成",
     }[event_name]
+    task_name = task.name if task is not None else (playlist_name or "-")
     for (channel_name, use_proxy, bot_token, _), result in zip(
         notifiers,
         results,
@@ -14033,7 +14107,7 @@ async def _send_event_notifications(
             state.add_log(
                 "notify",
                 f"Telegram {event_label}通知发送失败："
-                f"渠道={channel_name}，任务={task.name}，正文字符={len(event.text)}，"
+                f"渠道={channel_name}，任务={task_name}，正文字符={len(event.text)}，"
                 f"使用代理={'是' if use_proxy else '否'}，耗时={elapsed_ms:.0f}ms，"
                 f"异常={_notification_send_error_text(result, secrets=(bot_token,))}",
                 "WARNING",
@@ -14042,7 +14116,7 @@ async def _send_event_notifications(
             state.add_log(
                 "notify",
                 f"Telegram {event_label}通知发送成功："
-                f"渠道={channel_name}，任务={task.name}，耗时={elapsed_ms:.0f}ms",
+                f"渠道={channel_name}，任务={task_name}，耗时={elapsed_ms:.0f}ms",
             )
 
 
@@ -14101,6 +14175,49 @@ def _download_library_notification_summary(
         failed=counts["failed"],
         skipped=counts["skipped"],
         tracks=tuple(tracks),
+    )
+
+
+async def _playlist_download_notification_summary(
+    state: AppState,
+    playlist_id: int,
+    started_at: datetime | None,
+) -> PlaylistDownloadNotificationSummary:
+    if started_at is None:
+        return PlaylistDownloadNotificationSummary()
+    tracks = await state.repository.list_playlist_tracks(playlist_id)
+    attempted_tracks = [
+        track
+        for track in tracks
+        if _datetime_on_or_after(track.last_download_attempt_at, started_at)
+    ]
+    task_ids = {
+        track.torrent_record_id
+        for track in attempted_tracks
+        if track.torrent_record_id is not None
+    }
+    if not task_ids:
+        return PlaylistDownloadNotificationSummary(
+            playlist_added_count=sum(track.exists_in_library for track in attempted_tracks),
+        )
+    task_rows = [
+        task
+        for task in await state.repository.list_download_tasks()
+        if task.id in task_ids and _datetime_on_or_after(task.created_at, started_at)
+    ]
+    item_groups = await asyncio.gather(
+        *(state.repository.list_download_task_items(task.id) for task in task_rows)
+    )
+    size_values = [
+        _notification_size_bytes((task.resource_payload or {}).get("size_bytes"))
+        for task in task_rows
+    ]
+    known_sizes = [size for size in size_values if size is not None]
+    return PlaylistDownloadNotificationSummary(
+        torrent_count=len(task_rows),
+        size_bytes=sum(known_sizes) if known_sizes else None,
+        song_count=sum(len(items) for items in item_groups),
+        playlist_added_count=sum(track.exists_in_library for track in attempted_tracks),
     )
 
 
@@ -14180,6 +14297,21 @@ def _library_notification_body(
     return "\n".join(lines)
 
 
+def _playlist_download_notification_body(
+    playlist_name: str | None,
+    summary: PlaylistDownloadNotificationSummary,
+) -> str:
+    return "\n".join(
+        (
+            _notification_line("歌单", playlist_name),
+            _notification_line("下载种子数量", f"{summary.torrent_count} 个"),
+            _notification_line("下载体积", _format_size_bytes(summary.size_bytes)),
+            _notification_line("歌曲数量", f"{summary.song_count} 首"),
+            _notification_line("歌单新增数量", f"{summary.playlist_added_count} 首"),
+        )
+    )
+
+
 def _download_notification_track_value(value: str | None, max_length: int) -> str:
     return _bounded_notification_value(" ".join((value or "").split()), max_length)
 
@@ -14212,6 +14344,21 @@ def _format_size_bytes(value: object) -> str:
     if unit_index == 0:
         return f"{int(size)} {units[unit_index]}"
     return f"{size:.2f} {units[unit_index]}"
+
+
+def _notification_size_bytes(value: object) -> int | None:
+    size = _optional_int(value)
+    return size if size is not None and size >= 0 else None
+
+
+def _datetime_on_or_after(value: datetime | None, threshold: datetime) -> bool:
+    if value is None:
+        return False
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=UTC)
+    if threshold.tzinfo is None:
+        threshold = threshold.replace(tzinfo=UTC)
+    return value >= threshold
 
 
 def _format_datetime(value: datetime | None) -> str:
