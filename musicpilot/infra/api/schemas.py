@@ -220,6 +220,7 @@ class DownloadTaskResponse(BaseModel):
     source: str = ""
     last_error: str | None = None
     can_retry_processing: bool = False
+    retry_mode: Literal["ai_processing", "library_refresh"] | None = None
     ai_torrent_pending: bool = False
     auto_organize_mode: Literal["downloader", "directory"] | None = None
 

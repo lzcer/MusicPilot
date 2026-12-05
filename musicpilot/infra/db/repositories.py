@@ -125,6 +125,31 @@ def _retryable_torrent_record() -> ColumnElement[bool]:
     )
 
 
+def _library_refresh_retryable_torrent_record() -> ColumnElement[bool]:
+    active_processing = select(SystemTask.id).where(
+        SystemTask.task_type.in_((
+            "DOWNLOAD_REFRESH_LIBRARY", "DOWNLOAD_FINALIZE_LIBRARY",
+            "DOWNLOAD_TORRENT_SCRAPE", "DOWNLOAD_TORRENT_ORGANIZE",
+        )),
+        SystemTask.payload["torrent_record_id"].as_integer() == TorrentRecord.id,
+        SystemTask.status.in_(("WAIT", "RUNNING")),
+    ).exists()
+    non_terminal_item = select(TorrentRecordItem.id).where(
+        TorrentRecordItem.torrent_record_id == TorrentRecord.id,
+        TorrentRecordItem.status.not_in(("organized", "organize_skipped")),
+    ).exists()
+    has_item = select(TorrentRecordItem.id).where(
+        TorrentRecordItem.torrent_record_id == TorrentRecord.id,
+    ).exists()
+    return and_(
+        TorrentRecord.status == "failed",
+        TorrentRecord.payload["ai_torrent_review_failed"].as_boolean().is_not(True),
+        has_item,
+        ~non_terminal_item,
+        ~active_processing,
+    )
+
+
 def _playlist_track_download_active() -> ColumnElement[bool]:
     linked_download = select(TorrentRecord.id).where(
         TorrentRecord.id == PlaylistTrack.torrent_record_id, _active_torrent_record()
@@ -1935,6 +1960,13 @@ class SqlAlchemyMediaRepository:
             )
             return set(ids)
 
+    async def library_refresh_retryable_torrent_ids(self) -> set[int]:
+        async with self.database.session() as session:
+            ids = await session.scalars(
+                select(TorrentRecord.id).where(_library_refresh_retryable_torrent_record())
+            )
+            return set(ids)
+
     async def migrate_torrent_failure_history(self) -> None:
         async with self.database.session() as session:
             key = "torrent_file_failure_history_v1"
@@ -2009,6 +2041,25 @@ class SqlAlchemyMediaRepository:
                 "ai_torrent_retry": int(record.payload.get("ai_torrent_retry", 0)) + 1,
                 "ai_torrent_review_failed": False,
                 "ai_torrent_retry_stage": "scrape",
+            }
+            await session.commit()
+            return record
+
+    async def retry_library_refresh(self, task_id: int) -> TorrentRecord | None:
+        async with self.database.session() as session:
+            record = (await session.execute(
+                update(TorrentRecord)
+                .where(TorrentRecord.id == task_id, _library_refresh_retryable_torrent_record())
+                .values(status="refreshing_library")
+                .returning(TorrentRecord)
+            )).scalar_one_or_none()
+            if record is None:
+                return None
+            record.library_refreshed_at = None
+            record.last_error = None
+            record.payload = {
+                **record.payload,
+                "library_refresh_retry": int(record.payload.get("library_refresh_retry", 0)) + 1,
             }
             await session.commit()
             return record

@@ -552,6 +552,10 @@ class ScrapingSourceDirectoryNotFound(RuntimeError):
     pass
 
 
+class DownloadLibraryRefreshError(RuntimeError):
+    pass
+
+
 class MetadataSiteSearchTask:
     def __init__(
         self,
@@ -1256,14 +1260,21 @@ class DownloadRefreshLibraryExecutor:
                     "status": "stale",
                 }
             )
-        if await _uses_torrent_ai(self.state, record):
+        if (
+            await _uses_torrent_ai(self.state, record)
+            and payload.get("mode") != "library_refresh_retry"
+        ):
             await _schedule_download_refresh_library(self.state, record)
             return TaskExecutionResult(result={"torrent_record_id": task_id})
-        await _refresh_library_for_task(
-            self.state,
-            record,
-            use_scrape_task_manager=False,
-        )
+        try:
+            await _refresh_library_for_task(
+                self.state,
+                record,
+                use_scrape_task_manager=False,
+            )
+        except DownloadLibraryRefreshError as exc:
+            await _handle_download_library_refresh_error(self.state, task, task_id, exc)
+            raise
         latest = await self.state.repository.get_download_task(task_id)
         latest_status = (
             "missing"
@@ -1304,11 +1315,15 @@ class DownloadFinalizeLibraryExecutor:
                     "status": "missing" if record is None else "stale",
                 }
             )
-        await _finalize_download_refresh_if_ready_direct(
-            self.state,
-            task_id,
-            task_generation,
-        )
+        try:
+            await _finalize_download_refresh_if_ready_direct(
+                self.state,
+                task_id,
+                task_generation,
+            )
+        except DownloadLibraryRefreshError as exc:
+            await _handle_download_library_refresh_error(self.state, task, task_id, exc)
+            raise
         latest = await self.state.repository.get_download_task(task_id)
         latest_status = (
             "missing"
@@ -3214,7 +3229,19 @@ def create_app() -> FastAPI:
     async def downloads() -> list[DownloadTaskResponse]:
         tasks = await state.repository.list_download_tasks()
         retryable = await state.repository.retryable_torrent_ids()
-        return [_download_task_response(item, can_retry=item.id in retryable) for item in tasks]
+        library_refresh_retryable = await state.repository.library_refresh_retryable_torrent_ids()
+        return [
+            _download_task_response(
+                item,
+                can_retry=item.id in retryable or item.id in library_refresh_retryable,
+                retry_mode=(
+                    "library_refresh"
+                    if item.id in library_refresh_retryable
+                    else ("ai_processing" if item.id in retryable else None)
+                ),
+            )
+            for item in tasks
+        ]
 
     @app.post(
         "/api/downloads/{task_id}/retry-processing",
@@ -3223,6 +3250,20 @@ def create_app() -> FastAPI:
     async def retry_download_processing(task_id: int) -> DownloadTaskResponse:
         if await state.repository.get_download_task(task_id) is None:
             raise HTTPException(status_code=404, detail="下载任务不存在。")
+        library_refresh_retryable = (
+            await state.repository.library_refresh_retryable_torrent_ids()
+        )
+        if task_id in library_refresh_retryable:
+            record = await state.repository.retry_library_refresh(task_id)
+            if record is None:
+                raise HTTPException(status_code=409, detail="该任务当前状态不允许重试。")
+            await _sync_playlist_tracks_for_download_task(state, record)
+            await _enqueue_download_refresh_retry(state, record)
+            return _download_task_response(
+                record,
+                can_retry=False,
+                retry_mode=None,
+            )
         config = scraping_config_from_payload(await state.repository.get_system_settings())
         if not config.enabled:
             raise HTTPException(status_code=409, detail="请先开启刮削。")
@@ -3236,7 +3277,7 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=409, detail="仅整批 AI 刮削调用失败时可重试种子。")
         await _sync_playlist_tracks_for_download_task(state, record)
         await _schedule_ai_torrent(state, record)
-        return _download_task_response(record)
+        return _download_task_response(record, can_retry=False, retry_mode=None)
 
     @app.get("/api/downloads/{task_id}/items", response_model=list[DownloadTaskItemResponse])
     async def download_items(task_id: int) -> list[DownloadTaskItemResponse]:
@@ -9739,6 +9780,7 @@ def _system_task_response(item: SystemTask) -> SystemTaskResponse:
 
 def _download_task_response(
     item: TorrentRecord, *, can_retry: bool = False,
+    retry_mode: Literal["ai_processing", "library_refresh"] | None = None,
 ) -> DownloadTaskResponse:
     torrent_hash = None if _is_pending_hash(item.torrent_hash) else item.torrent_hash
     raw_auto_organize_mode = (item.payload or {}).get("auto_organize_mode")
@@ -9761,6 +9803,7 @@ def _download_task_response(
         source=item.source,
         last_error=item.last_error,
         auto_organize_mode=auto_organize_mode,
+        retry_mode=retry_mode,
     )
 
 
@@ -12538,6 +12581,31 @@ async def _schedule_download_refresh_library(
     )
 
 
+async def _enqueue_download_refresh_retry(
+    state: AppState,
+    task: TorrentRecord,
+) -> None:
+    generation = _download_task_generation(task)
+    retry = int((task.payload or {}).get("library_refresh_retry", 0))
+    await state.task_manager.enqueue(
+        TaskCreate(
+            task_type="DOWNLOAD_REFRESH_LIBRARY",
+            payload={
+                "torrent_record_id": task.id,
+                "torrent_record_generation": generation,
+                "task_name": task.name,
+                "mode": "library_refresh_retry",
+            },
+            resource_keys=[f"download-refresh:{task.id}"],
+            priority=DOWNLOAD_REFRESH_TASK_PRIORITY,
+            max_attempts=3,
+            idempotency_key=(
+                f"download-refresh-library:{task.id}:{generation}:manual-retry:{retry}"
+            ),
+        )
+    )
+
+
 def _match_status_by_name(
     statuses: tuple[DownloadStatus, ...], task: TorrentRecord,
 ) -> DownloadStatus | None:
@@ -12647,33 +12715,13 @@ async def _refresh_library_for_task(
             state, task, notification
         ):
             return
-        failed = await state.repository.update_download_task(
-            task.id,
-            status="failed",
-            last_error="No enabled default media server is configured.",
-        )
-        if failed is not None:
-            await _sync_playlist_tracks_for_download_task(state, failed)
-        state.add_log(
-            "library",
-            f"Library refresh failed for {task.name}: no media server",
-            "ERROR",
-        )
-        return
+        raise DownloadLibraryRefreshError("No enabled default media server is configured.")
     try:
         state.add_log("library", f"Refreshing media library via {server.name}: {task.name}")
         client = build_media_server_client(server)
         await client.start_scan()
     except Exception as exc:  # noqa: BLE001
-        failed = await state.repository.update_download_task(
-            task.id,
-            status="failed",
-            last_error=str(exc),
-        )
-        if failed is not None:
-            await _sync_playlist_tracks_for_download_task(state, failed)
-        state.add_log("library", f"Library refresh failed for {task.name}: {exc}", "ERROR")
-        return
+        raise DownloadLibraryRefreshError(_download_library_refresh_error_message(exc)) from exc
     refreshed = await state.repository.update_download_task(
         task.id,
         status="library_refreshed",
@@ -13205,6 +13253,44 @@ async def _finish_download_with_skipped_library_refresh_if_disabled(
     return True
 
 
+def _download_library_refresh_error_message(exc: BaseException) -> str:
+    return str(exc).strip() or type(exc).__name__
+
+
+async def _handle_download_library_refresh_error(
+    state: AppState,
+    system_task: object,
+    task_id: int,
+    exc: DownloadLibraryRefreshError,
+) -> None:
+    error_message = _download_library_refresh_error_message(exc)
+    attempts = max(int(getattr(system_task, "attempts", 1) or 1), 1)
+    max_attempts = max(int(getattr(system_task, "max_attempts", 1) or 1), 1)
+    record = await state.repository.get_download_task(task_id)
+    if record is None:
+        return
+    if attempts >= max_attempts:
+        failed = await state.repository.update_download_task(
+            task_id,
+            status="failed",
+            last_error=error_message,
+        )
+        if failed is not None:
+            await _sync_playlist_tracks_for_download_task(state, failed)
+        state.add_log(
+            "library",
+            f"Library refresh failed for {record.name}: {error_message}",
+            "ERROR",
+        )
+        return
+    state.add_log(
+        "library",
+        f"Library refresh retry scheduled for {record.name}: "
+        f"attempt={attempts + 1}/{max_attempts}, error={error_message}",
+        "WARNING",
+    )
+
+
 async def _finalize_download_refresh_if_ready(state: AppState, task_id: int) -> None:
     task = await state.repository.get_download_task(task_id)
     if task is None or task.status in {"library_refreshed", "library_refresh_skipped"}:
@@ -13302,33 +13388,13 @@ async def _finalize_download_refresh_if_ready_direct(
             state, task, notification
         ):
             return
-        failed = await state.repository.update_download_task(
-            task.id,
-            status="failed",
-            last_error="No enabled default media server is configured.",
-        )
-        if failed is not None:
-            await _sync_playlist_tracks_for_download_task(state, failed)
-        state.add_log(
-            "library",
-            f"Library refresh failed for {task.name}: no media server",
-            "ERROR",
-        )
-        return
+        raise DownloadLibraryRefreshError("No enabled default media server is configured.")
     try:
         state.add_log("library", f"Refreshing media library via {server.name}: {task.name}")
         client = build_media_server_client(server)
         await client.start_scan()
     except Exception as exc:  # noqa: BLE001
-        failed = await state.repository.update_download_task(
-            task.id,
-            status="failed",
-            last_error=str(exc),
-        )
-        if failed is not None:
-            await _sync_playlist_tracks_for_download_task(state, failed)
-        state.add_log("library", f"Library refresh failed for {task.name}: {exc}", "ERROR")
-        return
+        raise DownloadLibraryRefreshError(_download_library_refresh_error_message(exc)) from exc
     refreshed = await state.repository.update_download_task(
         task.id,
         status="library_refreshed",

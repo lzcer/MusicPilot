@@ -128,6 +128,7 @@ export type DownloadTask = {
   source?: string
   last_error?: string | null
   can_retry_processing?: boolean
+  retry_mode?: 'ai_processing' | 'library_refresh' | null
   ai_torrent_pending?: boolean
   auto_organize_mode?: 'downloader' | 'directory' | null
 }

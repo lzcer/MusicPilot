@@ -164,8 +164,8 @@ const {
                 color="primary"
                 variant="text"
                 size="small"
-                title="重试种子 AI 刮削"
-                :aria-label="`重试种子 AI 刮削 ${row.name}`"
+                :title="row.retry_mode === 'library_refresh' ? '重试曲库刷新' : '重试种子 AI 刮削'"
+                :aria-label="`${row.retry_mode === 'library_refresh' ? '重试曲库刷新' : '重试种子 AI 刮削'} ${row.name}`"
                 :loading="retryingDownloadIds.has(row.id)"
                 @click="retryDownloadProcessing(row)"
               />
