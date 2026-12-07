@@ -233,11 +233,11 @@ const mediaTypeOptions = ['', 'copy', 'mapped', 'source'].map((value) => ({
         </template>
         <template #item.status="{ item }">
           <v-chip
-            :color="mediaStatusColor(mediaTableRow(item).status)"
+            :color="mediaStatusColor(mediaTableRow(item))"
             size="small"
             variant="tonal"
           >
-            {{ mediaStatusText(mediaTableRow(item).status) }}
+            {{ mediaStatusText(mediaTableRow(item)) }}
           </v-chip>
         </template>
         <template #item.path="{ item }">

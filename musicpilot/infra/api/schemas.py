@@ -284,6 +284,7 @@ class DashboardMediaItemResponse(BaseModel):
     source_path: str
     operation_type: str
     status: str
+    error_message: str | None = None
     updated_at: datetime
 
 

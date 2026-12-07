@@ -348,6 +348,7 @@ export type DashboardMediaItem = {
   source_path: string
   operation_type: string
   status: string
+  error_message?: string | null
   updated_at: string
 }
 

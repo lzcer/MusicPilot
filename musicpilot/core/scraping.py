@@ -382,11 +382,17 @@ class LocalMusicScraper:
         self, source_file: Path, review: ScrapeReview, config: ScrapingConfig,
     ) -> None:
         if config.track_version_control and review.query and review.candidate:
-            score = await _candidate_match_score(
-                review.query, review.candidate, artist_service=self.artist_service,
-                reference_file=source_file,
-            )
-            if not score.variants_match or not score.collaboration_matches:
+            reference = _metadata_variant_signature(review.query, source_file=source_file)
+            candidate = _metadata_variant_signature(review.candidate)
+            if not strong_variants_match(reference, candidate):
+                raise ValueError("AI 候选与文件的歌曲版本不一致")
+            if (
+                (reference.artist_credits or reference.collaboration)
+                and (candidate.artist_credits or candidate.collaboration)
+                and not await _collaboration_signatures_match(
+                    reference, candidate, artist_service=self.artist_service,
+                )
+            ):
                 raise ValueError("AI 候选与文件的歌曲版本或合作歌手不一致")
         if not review.metadata.title.strip():
             raise ValueError("AI 刮削未能确认歌名")
@@ -1011,6 +1017,7 @@ class LocalMusicScraper:
                 if self.reviewer_for is None or config.ai_settings is None:
                     raise ValueError("AI 刮削服务尚未配置")
                 context = {
+                    "source_directory": str(source_file.parent),
                     "filename": source_file.name,
                     "folders": [
                         parent.name for parent in list(source_file.parents)[:3] if parent.name
@@ -1742,8 +1749,11 @@ class LocalMusicScraper:
         source_metadata: TrackMetadata,
         match_metadata: TrackMetadata,
         required: tuple[RequiredMetadata, ...] = (),
+        *, preserve_sources: bool = False,
     ) -> tuple[TrackMetadata, ...]:
-        return await self._search_metadata_candidates(source_metadata, match_metadata, required)
+        return await self._search_metadata_candidates(
+            source_metadata, match_metadata, required, preserve_sources=preserve_sources,
+        )
 
     async def select_metadata_candidate(
         self,
@@ -1887,6 +1897,7 @@ class LocalMusicScraper:
         source_metadata: TrackMetadata,
         match_metadata: TrackMetadata,
         required: tuple[RequiredMetadata, ...],
+        *, preserve_sources: bool = False,
     ) -> tuple[TrackMetadata, ...]:
         # Build search tuples: (title, artist) from various sources
         searches: list[tuple[str, str | None]] = []
@@ -1932,6 +1943,8 @@ class LocalMusicScraper:
             ):
                 for candidate in batch:
                     key = _metadata_candidate_key(candidate)
+                    if preserve_sources:
+                        key = (*key, candidate.extra.get("source"), candidate.extra.get("source_id"))
                     if key in seen:
                         continue
                     seen.add(key)
@@ -2111,7 +2124,7 @@ def _read_torrent_review_files(files: dict[int, tuple[Path, str]]) -> dict[int, 
                 continue
             file_ids[resolved] = key
             tags = read_track_metadata(resolved, fallback_title=False)
-            tracks[key] = TorrentReviewFile(relative_path, tags)
+            tracks[key] = TorrentReviewFile(relative_path, tags, source_directory=resolved.parent)
         except Exception as exc:
             tracks[key] = TorrentReviewFile(relative_path, None, str(exc) or type(exc).__name__)
     return tracks

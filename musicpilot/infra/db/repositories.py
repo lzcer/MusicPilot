@@ -3376,6 +3376,34 @@ class SqlAlchemyMediaRepository:
             result = await session.execute(select(Subscription).order_by(Subscription.id))
             return list(result.scalars().all())
 
+    async def scraped_album_tracks(self, directory: Path, album: str) -> tuple[TrackMetadata, ...]:
+        release_id = MediaFile.metadata_payload["extra"]["netease_album_id"].as_string()
+        prefix = os.path.join(str(directory), "")
+        relative_path = func.substr(MediaFile.source_path, len(prefix) + 1)
+        album_key = normalize_artist_name(album)
+        async with self.database.session() as session:
+            rows = await session.execute(
+                select(
+                    MediaFile.source_path, MediaFile.title, MediaFile.artist, MediaFile.album,
+                    MediaFile.track_number, release_id,
+                )
+                .where(
+                    MediaFile.status == "success", MediaFile.album.is_not(None),
+                    MediaFile.source_path.startswith(prefix, autoescape=True),
+                    ~relative_path.contains(os.sep, autoescape=True),
+                )
+                .order_by(MediaFile.id.desc())
+            )
+            return tuple(
+                TrackMetadata(
+                    title=title, artist=artist, album=name, track_number=number,
+                    extra={"netease_album_id": rid} if rid else {},
+                )
+                for path, title, artist, name, number, rid in rows
+                if title and Path(path).parent == directory
+                and normalize_artist_name(name) == album_key
+            )
+
     async def list_media_files(self) -> list[MediaFile]:
         async with self.database.session() as session:
             result = await session.execute(select(MediaFile).order_by(MediaFile.id.desc()))

@@ -17,6 +17,7 @@ from openai import APIConnectionError, APIStatusError, APITimeoutError, RateLimi
 from pydantic import SecretStr
 
 _RATE_LIMIT_RETRIES = 3
+_SERVICE_UNAVAILABLE_RETRIES = 3
 _AI_CONNECT_TIMEOUT_SECONDS = 15.0
 _AI_READ_TIMEOUT_SECONDS = 300.0
 _AI_WRITE_TIMEOUT_SECONDS = 60.0
@@ -112,6 +113,7 @@ class AiRequestQueue(AgentMiddleware[AgentState[Any], Any]):
     ) -> ModelResponse[Any]:
         service = urlsplit(str(getattr(request.model, "openai_api_base", ""))).netloc.lower()
         rate_retries = 0
+        service_retries = 0
         transient_retried = False
         while True:
             async with self._slot(service):
@@ -132,6 +134,16 @@ class AiRequestQueue(AgentMiddleware[AgentState[Any], Any]):
                     continue
                 except APIStatusError as exc:
                     retry = exc.response.headers.get("x-should-retry")
+                    if exc.status_code == 503 and retry != "false":
+                        delay = _retry_after(exc, 2 ** (service_retries + 1))
+                        self._cool_down(service, delay)
+                        if service_retries >= _SERVICE_UNAVAILABLE_RETRIES:
+                            raise ValueError(
+                                f"AI 模型请求失败（HTTP 503），服务暂不可用，"
+                                f"已重试 {service_retries} 次，请稍后重试"
+                            ) from None
+                        service_retries += 1
+                        continue
                     if transient_retried or retry == "false" or (
                         retry != "true" and exc.status_code not in {408, 409}
                         and exc.status_code < 500
@@ -194,6 +206,8 @@ async def invoke(
             config={"recursion_limit": recursion_limit},
         )
     except APIStatusError as exc:
+        if exc.status_code == 503:
+            raise ValueError("AI 模型请求失败（HTTP 503），服务暂不可用，请稍后重试") from None
         if report_service_error:
             raise ValueError(
                 f"AI 模型请求失败（HTTP {exc.status_code}，{_service_error_category(exc)}）"

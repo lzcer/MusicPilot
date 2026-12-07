@@ -11,7 +11,7 @@ from pathlib import Path
 
 import httpx
 
-from musicpilot.core.scrape_review import TagField
+from musicpilot.core.scrape_review import TagField, artist_tag_values
 from musicpilot.core.scraping import read_track_metadata
 from musicpilot.ports.metadata import AlbumIdentity, TrackMetadata
 
@@ -56,9 +56,9 @@ def _replace_selected_tags(
     trigger_fields: tuple[TagField, ...],
 ) -> TrackMetadata:
     target = path.resolve(strict=True)
-    with tempfile.NamedTemporaryFile(dir=target.parent, suffix=".tmp", delete=False) as temp:
-        staged = Path(temp.name)
-    try:
+    with tempfile.TemporaryDirectory(dir=target.parent) as directory:
+        # Mutagen uses the filename for detection. A suffix-only name is invisible to audio scans.
+        staged = Path(directory) / (target.suffix or ".tmp")
         shutil.copy2(target, staged)
         _write_selected_tags(staged, metadata, fields, cover, optional_fields)
         actual = read_track_metadata(staged, fallback_title=False)
@@ -67,6 +67,8 @@ def _replace_selected_tags(
         for field in fields:
             if field == "cover":
                 valid = actual.has_cover
+            elif field == "artist":
+                valid = artist_tag_values(actual.artist) == artist_tag_values(metadata.artist)
             else:
                 valid = getattr(actual, field) == getattr(metadata, field)
             if valid:
@@ -82,8 +84,6 @@ def _replace_selected_tags(
             return read_track_metadata(target, fallback_title=False)
         os.replace(staged, target)
         return result
-    finally:
-        staged.unlink(missing_ok=True)
 
 
 def _write_selected_tags(
@@ -109,10 +109,7 @@ def _write_selected_tags(
                 audio.add_tags()
             for field in text_fields:
                 value = str(getattr(metadata, field))
-                values = (
-                    [name.strip() for name in value.split(",") if name.strip()]
-                    if field == "artist" else [value]
-                )
+                values = artist_tag_values(value) if field == "artist" else [value]
                 if isinstance(audio.tags, ID3):
                     frame = frames[field]
                     audio.tags.setall(frame.__name__, [frame(encoding=3, text=values)])
@@ -191,11 +188,7 @@ def _set_tag(
 ) -> None:
     if value:
         try:
-            values = (
-                [item.strip() for item in value.split(",") if item.strip()]
-                if split_commas
-                else [value]
-            )
+            values = artist_tag_values(value) if split_commas else [value]
             audio[key] = values
         except Exception:
             return

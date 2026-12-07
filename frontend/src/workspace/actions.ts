@@ -368,8 +368,8 @@ export interface WorkspaceActions {
   playlistTrackStatusColor(status: string): string
   downloadTaskItemStatusText(status: string): string
   downloadTaskItemStatusColor(status: string): string
-  mediaStatusColor(status: string): 'success' | 'warning' | 'error'
-  mediaStatusText(status: string): '失败' | '跳过' | '成功'
+  mediaStatusColor(row: Pick<MediaFile, 'status' | 'error_message'>): 'success' | 'warning' | 'error'
+  mediaStatusText(row: Pick<MediaFile, 'status' | 'error_message'>): '失败' | '待核实' | '跳过' | '成功'
   mediaOperationTypeText(type: string | undefined): string
   mediaOperationReason(row: MediaFile): string
   mediaRemark(row: MediaFile): string

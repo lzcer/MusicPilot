@@ -21,7 +21,7 @@ from collections import Counter, OrderedDict, deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
-from functools import lru_cache
+from functools import lru_cache, partial
 from html import escape
 from pathlib import Path, PureWindowsPath
 from secrets import compare_digest, token_urlsafe
@@ -1560,27 +1560,34 @@ class AppState:
         self._metadata_source_semaphores_lock = asyncio.Lock()
         self._active_playlist_candidate_ids: set[int] = set()
         self._playlist_candidate_cleanup_tasks: dict[int, asyncio.Task[None]] = {}
-        self.scraping_metadata = MetadataCascade(
-            [MultiSourceMusicProvider(source_gate=self.run_metadata_source)]
-        )
+        scraping_provider = MultiSourceMusicProvider(source_gate=self.run_metadata_source)
+        self.scraping_metadata = MetadataCascade([scraping_provider])
         self.scraper = LocalMusicScraper(
             metadata=self.scraping_metadata,
             tag_writer=MutagenTagWriter(),
             artist_service=self.artist_service,
         )
         self.metadata_mcp = MetadataMcp(
-            self.scraper.search_metadata_candidates,
+            partial(self.scraper.search_metadata_candidates, preserve_sources=True),
             lambda result: _preview_torrent_files(
                 self, TorrentFileListRequest(source=result.source, download_url=result.download_url)
             ),
         )
         self.ai_request_queue = AiRequestQueue(AiSettings().max_concurrency)
 
+        async def lookup_source_release(directory: Path, album: str) -> tuple[TrackMetadata, ...]:
+            siblings = await self.repository.scraped_album_tracks(directory, album)
+            return await scraping_provider.release_tracks(album, siblings)
+
         @lru_cache(maxsize=1)
         def agent_for(ai: AiSettings) -> ScrapeAgent:
             return ScrapeAgent(
                 model=ai.model, api_key=ai.api_key, base_url=ai.base_url,
                 lookup=self.metadata_mcp.lookup, request_queue=self.ai_request_queue,
+                lookup_release=scraping_provider.release_tracks,
+                search_album=scraping_provider.search_album_tracks,
+                lookup_source_release=lookup_source_release,
+                resolve_artist=self.artist_service.resolve_performer_credit,
             )
 
         self.scraper.reviewer_for = lambda ai: agent_for(ai).review
@@ -9716,6 +9723,7 @@ def _dashboard_response(
                     source_path=item.source_path,
                     operation_type=item.operation_type,
                     status=item.status,
+                    error_message=item.error_message,
                     updated_at=item.updated_at,
                 )
                 for item in media["recent"]

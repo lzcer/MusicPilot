@@ -212,8 +212,8 @@ const {
                 <v-chip size="small" variant="outlined" class="mp-info-badge">
                   {{ mediaOperationTypeText(item.operation_type) }}
                 </v-chip>
-                <v-chip :color="mediaStatusColor(item.status)" size="small" variant="tonal">
-                  {{ mediaStatusText(item.status) }}
+                <v-chip :color="mediaStatusColor(item)" size="small" variant="tonal">
+                  {{ mediaStatusText(item) }}
                 </v-chip>
               </div>
             </li>

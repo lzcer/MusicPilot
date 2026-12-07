@@ -268,6 +268,27 @@ class ArtistService:
             ).name
         return name
 
+    async def resolve_performer_credit(self, name: str, lineup: tuple[str, ...]) -> str | None:
+        key = normalize_artist_name(name)
+        matches = set()
+        for performer in lineup:
+            aliases = await self.get_aliases(performer)
+            for alias in (performer, *aliases):
+                full_name = normalize_artist_name(alias)
+                if full_name == key or (
+                    key.isascii() and key.isalpha() and len(key) > 1
+                    and full_name.startswith(key + " ")
+                ):
+                    matches.add(normalize_artist_name(performer))
+                    break
+        if matches:
+            if len(matches) != 1:
+                return None
+            return next(p for p in lineup if normalize_artist_name(p) in matches)
+        candidates = artist_identity_candidates(name)
+        artists = await self._find_identity_artists(candidates)
+        return str(artists[0].name) if len(artists) == 1 else None
+
     async def has_artist_name(self, name: str | None) -> bool:
         if not name:
             return False

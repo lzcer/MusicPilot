@@ -333,13 +333,15 @@ export function createFormattingActions(state: WorkspaceState, actions: Workspac
     )
   }
 
-  function mediaStatusColor(status: string) {
-    if (status === 'failed') return 'error'
-    if (status === 'skipped') return 'warning'
+  function mediaStatusColor(row: Pick<MediaFile, 'status' | 'error_message'>) {
+    const label = mediaStatusText(row)
+    if (label === '失败') return 'error'
+    if (label === '跳过' || label === '待核实') return 'warning'
     return 'success'
   }
 
-  function mediaStatusText(status: string) {
+  function mediaStatusText({ status, error_message }: Pick<MediaFile, 'status' | 'error_message'>) {
+    if (status === 'failed' && error_message?.startsWith('AI 刮削待核实')) return '待核实'
     if (status === 'failed') return '失败'
     if (status === 'skipped') return '跳过'
     return '成功'

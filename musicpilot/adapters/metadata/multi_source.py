@@ -7,12 +7,13 @@ import random
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from typing import TypeVar
+from typing import Any, TypeVar
 from uuid import uuid1
 
 import httpx
 from opencc import OpenCC
 
+from musicpilot.adapters.metadata.album_tracks import AlbumSource, lookup_album_tracks
 from musicpilot.ports.metadata import TrackMetadata
 
 _OPENCC_T2S = OpenCC("t2s")
@@ -32,6 +33,7 @@ class _SourceSong:
     year: str | None = None
     album_artist: str | None = None
     track_number: int | None = None
+    netease_album_id: int | None = None
 
 
 class MultiSourceMusicProvider:
@@ -327,9 +329,129 @@ class MultiSourceMusicProvider:
                     album_img=_optional_string(album.get("picUrl")),
                     year=_timestamp_year_text(album.get("publishTime")),
                     track_number=_positive_int(song.get("no")),
+                    netease_album_id=_positive_int(album.get("id")),
                 )
             )
         return tuple(item for item in results if item.song_id and item.name)
+
+    async def release_tracks(
+        self, album: str, siblings: tuple[TrackMetadata, ...] = (),
+    ) -> tuple[TrackMetadata, ...]:
+        return await self._run_with_source_gate(
+            "netease", album, None, lambda: self._netease_release_tracks(album, siblings),
+        )
+
+    async def search_album_tracks(
+        self, source: AlbumSource, album: str, artist: str,
+    ) -> tuple[TrackMetadata, ...]:
+        return await self._run_with_source_gate(
+            source, album, artist, lambda: lookup_album_tracks(self._client, source, album, artist),
+        )
+
+    async def _netease_release_tracks(
+        self, album: str, siblings: tuple[TrackMetadata, ...],
+    ) -> tuple[TrackMetadata, ...]:
+        album_key = _normalize_source_text(album)
+        known_ids = {
+            rid for track in siblings if (rid := _positive_int(track.extra.get("netease_album_id")))
+        }
+        if len(known_ids) == 1:
+            tracks = await self._netease_album_tracks(next(iter(known_ids)), album_key)
+            if tracks:
+                return tracks
+
+        for endpoint in ("search/get/web", "cloudsearch/pc"):
+            data = await self._netease_album_request(endpoint, {
+                "s": album, "type": 10, "limit": 10, "offset": 0,
+            })
+            result = data.get("result") or {}
+            albums = result.get("albums") if isinstance(result, dict) else None
+            if not isinstance(albums, list):
+                continue
+            release_ids = dict.fromkeys(
+                rid for row in albums if isinstance(row, dict)
+                and _normalize_source_text(row.get("name")) == album_key
+                and (rid := _positive_int(row.get("id")))
+            )
+            matches = []
+            for rid in list(release_ids)[:3]:
+                matches.extend(await self._netease_album_tracks(rid, album_key))
+            if matches:
+                return tuple(matches)
+
+        # Older successful reviews may have track credits but no stored release ID.
+        if len(known_ids) > 1:
+            return ()
+        anchors = dict.fromkeys((t.title, t.artist, t.track_number) for t in siblings if t.artist)
+        for title, artist, number in list(anchors)[:2]:
+            songs = await self._fetch_id3_by_title("netease", title, artist)
+            title_key, artist_key = _normalize_source_text(title), _normalize_source_text(artist)
+            ids = {
+                song.netease_album_id for song in songs if song.netease_album_id
+                and _normalize_source_text(song.album) == album_key
+                and _normalize_source_text(song.name) == title_key
+                and _normalize_source_text(song.artist) == artist_key
+            }
+            if len(ids) == 1:
+                tracks = await self._netease_album_tracks(ids.pop(), album_key)
+                if any(
+                    _normalize_source_text(track.title) == title_key
+                    and _normalize_source_text(track.artist) == artist_key
+                    and (not number or track.track_number == number)
+                    for track in tracks
+                ):
+                    return tracks
+        return ()
+
+    async def _netease_album_request(
+        self, endpoint: str, params: dict[str, str | int] | None = None,
+    ) -> dict[str, Any]:
+        try:
+            response = await self._client.get(
+                f"https://music.163.com/api/{endpoint}", params=params,
+                headers={"Referer": "https://music.163.com/", "User-Agent": "Mozilla/5.0"},
+            )
+            response.raise_for_status()
+            data = response.json()
+            return data if isinstance(data, dict) and data.get("code", 200) == 200 else {}
+        except (httpx.HTTPError, ValueError):
+            logger.debug("NetEase album request failed: %s", endpoint, exc_info=True)
+            return {}
+
+    async def _netease_album_tracks(
+        self, release_id: int, album_key: str,
+    ) -> tuple[TrackMetadata, ...]:
+        data = await self._netease_album_request(f"v1/album/{release_id}")
+        release = data.get("album")
+        if (
+            not isinstance(release, dict) or _positive_int(release.get("id")) != release_id
+            or _normalize_source_text(release.get("name")) != album_key
+        ):
+            return ()
+        album_artists = release.get("artists") or [release.get("artist")]
+        album_credit = _netease_credit(album_artists)
+        tracks = []
+        songs = data.get("songs")
+        if not isinstance(songs, list):
+            return ()
+        for row in songs:
+            if not isinstance(row, dict) or not isinstance(row.get("name"), str) or not row["name"]:
+                continue
+            artists = row.get("ar") or row.get("artists") or []
+            extra = {
+                "source": "netease", "release_id": str(release_id),
+                "source_id": str(row.get("id") or ""),
+            }
+            if disc := _positive_int(row.get("cd")):
+                extra["disc_number"] = str(disc)
+            tracks.append(TrackMetadata(
+                title=row["name"], album=release["name"],
+                artist=_netease_credit(artists), album_artist=album_credit,
+                year=_parse_year(_timestamp_year_text(release.get("publishTime"))),
+                track_number=_positive_int(row.get("no")), cover_url=release.get("picUrl"),
+                extra=extra,
+            ))
+        return tuple(tracks)
 
     async def _netease_track_details(
         self, songs: tuple[_SourceSong, ...],
@@ -364,6 +486,7 @@ class MultiSourceMusicProvider:
                 track_number=_positive_int(detail.get("no")) or song.track_number,
                 year=_timestamp_year_text(album.get("publishTime")) or song.year,
                 album_img=album.get("picUrl") or song.album_img,
+                netease_album_id=_positive_int(album.get("id")) or song.netease_album_id,
             ))
         return tuple(enriched)
 
@@ -570,7 +693,18 @@ def _normalize_source_text(value: str | None) -> str:
     return _OPENCC_T2S.convert(text)
 
 
+def _netease_credit(artists: object) -> str | None:
+    if not isinstance(artists, list):
+        return None
+    return ", ".join(
+        a["name"] for a in artists if isinstance(a, dict) and isinstance(a.get("name"), str)
+    ) or None
+
+
 def _song_metadata(song: _SourceSong, lyrics: str | None) -> TrackMetadata:
+    extra = {"source": song.source, "source_id": song.song_id}
+    if song.netease_album_id:
+        extra["netease_album_id"] = str(song.netease_album_id)
     return TrackMetadata(
         title=song.name,
         artist=song.artist or None,
@@ -580,7 +714,7 @@ def _song_metadata(song: _SourceSong, lyrics: str | None) -> TrackMetadata:
         year=_parse_year(song.year),
         lyrics=lyrics,
         cover_url=song.album_img,
-        extra={"source": song.source, "source_id": song.song_id},
+        extra=extra,
     )
 
 

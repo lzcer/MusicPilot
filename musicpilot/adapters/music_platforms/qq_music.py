@@ -251,7 +251,7 @@ class QQMusicDiscoveryAdapter:
             duration_seconds=_optional_int(track.get("interval")),
         )
 
-    async def _album_detail(self, item_id: str) -> DiscoveryItemDetail:
+    async def album_data(self, item_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
         detail_data, tracks_data = await asyncio.gather(
             self._musicu(
                 "music.musichallAlbum.AlbumInfoServer",
@@ -267,6 +267,22 @@ class QQMusicDiscoveryAdapter:
         basic = _mapping(detail_data.get("basicInfo"))
         if not basic or not _optional_string(basic.get("albumMid")):
             raise QQMusicResourceNotFound("QQ 音乐专辑不存在。")
+        songs = list(_list(tracks_data.get("songList")))
+        total = _optional_int(tracks_data.get("totalNum")) or len(songs)
+        while songs and len(songs) < total:
+            page = await self._musicu(
+                "music.musichallAlbum.AlbumSongList", "GetAlbumSongList",
+                {"albumMid": item_id, "begin": len(songs), "num": 500},
+            )
+            more = _list(page.get("songList"))
+            if not more or more[0] in songs:
+                break
+            songs.extend(more)
+        return detail_data, {**tracks_data, "songList": songs}
+
+    async def _album_detail(self, item_id: str) -> DiscoveryItemDetail:
+        detail_data, tracks_data = await self.album_data(item_id)
+        basic = _mapping(detail_data.get("basicInfo"))
         tracks = _tracks_from_wrapped_song_list(tracks_data.get("songList"))
         artist_name = _singer_names(detail_data.get("singer"))
         if not artist_name and tracks:
