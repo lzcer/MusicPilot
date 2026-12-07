@@ -9,6 +9,7 @@ from typing import Literal
 from opencc import OpenCC
 
 from musicpilot.core.artist import split_artist_credit
+from musicpilot.core.metadata import simplify_title
 
 TrackVariant = Literal[
     "live",
@@ -228,7 +229,7 @@ def build_track_variant_signature(
 
     return TrackVariantSignature(
         base_title=parsed_title.base_title,
-        normalized_base_title=normalize_track_match_text(parsed_title.base_title),
+        normalized_base_title=normalize_track_match_text(simplify_title(parsed_title.base_title)),
         strong_variants=frozenset(strong_variants),
         weak_variants=frozenset(weak_variants),
         artist_credits=tuple(credits),

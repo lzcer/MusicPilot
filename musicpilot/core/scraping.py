@@ -17,7 +17,7 @@ from weakref import WeakValueDictionary
 from opencc import OpenCC
 
 from musicpilot.core.artist import ArtistService, split_artist_credit
-from musicpilot.core.metadata import MetadataCascade
+from musicpilot.core.metadata import MetadataCascade, simplify_title
 from musicpilot.core.scrape_review import (
     AiSettings,
     ReviewBatch,
@@ -139,7 +139,6 @@ _DIR_NOISE_RE = re.compile(
 )
 _ARTIST_SEP_RE = re.compile(r"\s+[–—\-|/]\s+")
 _DISC_DIR_RE = re.compile(r"^(?:CD|Disc|Disk|ディスク|Volume|Vol)\s*\d+", re.I)
-_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _SEARCH_TITLE_TRANSLATION = str.maketrans(
     {
         "妳": "你",
@@ -1899,42 +1898,26 @@ class LocalMusicScraper:
         required: tuple[RequiredMetadata, ...],
         *, preserve_sources: bool = False,
     ) -> tuple[TrackMetadata, ...]:
-        # Build search tuples: (title, artist) from various sources
         searches: list[tuple[str, str | None]] = []
-        seen_queries: set[tuple[str, str | None]] = set()
-
-        for title, artist in [
+        title_only: list[tuple[str, None]] = []
+        references = (
             (match_metadata.title, match_metadata.artist),
             (source_metadata.title, source_metadata.artist),
-        ]:
-            for search_title in _metadata_search_titles(title):
-                # Search with each alias of the artist
-                if self.artist_service is not None and artist:
-                    aliases = await self.artist_service.get_aliases(artist)
-                    for alias in aliases:
-                        query: tuple[str, str | None] = (search_title, alias)
-                        if query not in seen_queries:
-                            seen_queries.add(query)
-                            searches.append(query)
-                else:
-                    query = (search_title, artist)
-                    if query not in seen_queries:
-                        seen_queries.add(query)
-                        searches.append(query)
-
-        # Also add a pure title search as fallback
-        for title in (match_metadata.title, source_metadata.title):
-            for search_title in _metadata_search_titles(title):
-                query = (search_title, None)
-                if query not in seen_queries:
-                    seen_queries.add(query)
-                    searches.append(query)
+        )
+        for title, artist in dict.fromkeys(references):
+            titles = _metadata_search_titles(title)
+            if not titles:
+                continue
+            aliases: Iterable[str | None] = (artist,)
+            if self.artist_service is not None and artist:
+                aliases = await self.artist_service.get_aliases(artist)
+            for term in titles:
+                searches.extend((term, alias) for alias in aliases)
+                title_only.append((term, None))
 
         candidates: list[TrackMetadata] = []
         seen: set[tuple[object, ...]] = set()
-        for title, artist in searches:
-            if not title:
-                continue
+        for title, artist in dict.fromkeys(searches + title_only):
             async for batch in _iter_metadata_candidate_batches(
                 self.metadata,
                 title=title,
@@ -3518,25 +3501,15 @@ def _parse_artist_title(value: str | None) -> tuple[str, str] | None:
     return None
 
 
-def _metadata_search_title(title: str | None) -> str | None:
-    text = _strip_track_prefix(unicodedata.normalize("NFKC", str(title or "").strip()))
-    if not text:
-        return None
-    if not _CJK_RE.search(text):
-        return text
-    normalized = _t2s.convert(text).translate(_SEARCH_TITLE_TRANSLATION)
-    return normalized.strip() or text
-
-
 def _metadata_search_titles(title: str | None) -> tuple[str, ...]:
     values: list[str] = []
-    for item in (
-        title,
-        build_track_variant_signature(title=title).base_title,
-    ):
-        search_title = _metadata_search_title(item)
-        if search_title and search_title not in values:
-            values.append(search_title)
+    base_title = build_track_variant_signature(title=title).base_title
+    for item in dict.fromkeys((title, base_title)):
+        original = _strip_track_prefix(unicodedata.normalize("NFKC", item or ""))
+        simplified = simplify_title(original)
+        for term in (original, simplified, simplified.translate(_SEARCH_TITLE_TRANSLATION)):
+            if term and term not in values:
+                values.append(term)
     return tuple(values)
 
 
@@ -3698,7 +3671,7 @@ def _candidate_has_conflicting_album(existing: TrackMetadata, candidate: TrackMe
     return bool(
         _metadata_has_value(existing, "album")
         and _metadata_has_value(candidate, "album")
-        and _match_score(existing.album, candidate.album) == 0
+        and _title_match_score(existing.album, candidate.album) == 0
     )
 
 
@@ -4103,7 +4076,7 @@ def _metadata_candidate_key(metadata: TrackMetadata) -> tuple[object, ...]:
         signature.normalized_base_title,
         signature.artist_credit_keys
         or ((_normalize_match_text(metadata.artist),) if metadata.artist else ()),
-        _normalize_match_text(metadata.album),
+        _normalize_match_text(simplify_title(metadata.album)),
         _normalize_match_text(metadata.album_artist),
         metadata.year,
         metadata.track_number,
@@ -4149,13 +4122,13 @@ async def _metadata_match_score(
 ) -> _MatchScore:
     existing_title = _metadata_variant_signature(existing).base_title
     scraped_title = _metadata_variant_signature(scraped).base_title
-    title_score = _match_score(existing_title, scraped_title)
+    title_score = _title_match_score(existing_title, scraped_title)
     artist_score = await _match_artist_with_aliases(
         existing.artist,
         scraped.artist,
         artist_service=artist_service,
     )
-    album_score = _match_score(existing.album, scraped.album)
+    album_score = _title_match_score(existing.album, scraped.album)
 
     # Strong penalty: existing artist known but candidate artist doesn't match
     if _metadata_has_value(existing, "artist") and artist_score == 0:
@@ -4169,6 +4142,10 @@ async def _metadata_match_score(
     # If artist is unknown but title matches, that might be OK — but
     # a complete mismatch of everything means this candidate is wrong
     return _MatchScore(title=title_score, artist=artist_score, album=album_score)
+
+
+def _title_match_score(left: str | None, right: str | None) -> int:
+    return _match_score(simplify_title(left), simplify_title(right))
 
 
 def _match_score(left: str | None, right: str | None) -> int:

@@ -14,6 +14,7 @@ from starlette.requests import Request
 from starlette.types import Receive, Scope, Send
 
 from musicpilot.core.events import SearchResult
+from musicpilot.core.metadata import normalize_title
 from musicpilot.infra.api.schemas import TorrentFileResponse
 from musicpilot.infra.auth import require_session
 from musicpilot.ports.metadata import TrackMetadata
@@ -58,11 +59,12 @@ class MetadataMcp:
             if not query.title:
                 raise ValueError("歌名不能为空")
             matches = await search(query, query)
-            if album.strip():
+            album_key = normalize_title(album)
+            if album_key:
                 matches = tuple(
                     sorted(
                         matches,
-                        key=lambda m: (m.album or "").casefold() != album.strip().casefold(),
+                        key=lambda m: normalize_title(m.album) != album_key,
                     )
                 )
             return Candidates(candidates=list(matches[:25]))

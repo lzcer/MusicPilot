@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath
 
 from musicpilot.core.artist import normalize_artist_name, split_artist_credit
+from musicpilot.core.metadata import normalize_title
 from musicpilot.ports.metadata import TrackMetadata
 
 
@@ -87,14 +88,14 @@ async def read_track_evidence(
             credits = []
             clean_title = title
 
-    possible_titles = {normalize_artist_name(x) for x in (stem, title, clean_title)}
-    if clean_title and (not tags.title or normalize_artist_name(tags.title) in possible_titles):
+    possible_titles = {normalize_title(x) for x in (stem, title, clean_title)}
+    if clean_title and (not tags.title or normalize_title(tags.title) in possible_titles):
         fields["title"] = LocalTagValue(clean_title, file.name)
         if credits:
             fields["artist"] = LocalTagValue(", ".join(dict.fromkeys(credits)), file.name)
         for folder in file.parents:
             album_part = folder.name.split(" - ", 1)[-1].strip()
-            if album and normalize_artist_name(album_part) == normalize_artist_name(album):
+            if album and normalize_title(album_part) == normalize_title(album):
                 fields["album"] = LocalTagValue(album_part, folder.name)
                 break
     return TrackEvidence(fields, number, int(disc[1]) if disc else None)

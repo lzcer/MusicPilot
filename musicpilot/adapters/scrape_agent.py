@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field, SecretStr, SkipValidation, ValidationErro
 from musicpilot.adapters.ai_model import AiRequestQueue, chat_model, invoke
 from musicpilot.adapters.metadata.album_tracks import AlbumSource
 from musicpilot.core.artist import normalize_artist_name, split_artist_credit
+from musicpilot.core.metadata import normalize_title, simplify_title
 from musicpilot.core.scrape_evidence import PerformerResolver, TrackEvidence, read_track_evidence
 from musicpilot.core.scrape_review import (
     ScrapeReview,
@@ -119,7 +120,7 @@ class ReviewTrack:
     ) -> list[TrackMetadata]:
         matched = []
         target_album = self.assessment.album or self.tags.album
-        target = normalize_artist_name(album) == normalize_artist_name(target_album)
+        target = normalize_title(album) == normalize_title(target_album)
         number = next(
             (int(r.value) for r in self.readings if r.field == "track_number"),
             self.evidence.track_number,
@@ -266,7 +267,14 @@ class ScrapeAgent:
                 if album:
                     await lookups.find(key, "netease", a.title, album, a.artist)
                 if a.title:
-                    await lookups.find(key, "songs", a.title, album, a.artist)
+                    title = a.title
+                    file_title = evidence.fields.get("title")
+                    if (
+                        file_title and file_title.value != simplify_title(file_title.value)
+                        and normalize_title(file_title.value) == normalize_title(title)
+                    ):
+                        title = file_title.value
+                    await lookups.find(key, "songs", title, album, a.artist)
             except Exception as exc:
                 pending.pop(key, None)
                 results[key] = f"读取本地曲目依据失败：{exc}"
@@ -420,9 +428,8 @@ def _local_readings(
         if not quote or not any(quote in text for text in texts):
             continue
         parts = split_artist_credit(value) if field in {"artist", "album_artist"} else [value]
-        if not parts or not all(
-            normalize_artist_name(p) in normalize_artist_name(quote) for p in parts
-        ):
+        normalize = normalize_title if field in {"title", "album"} else normalize_artist_name
+        if not parts or not all(normalize(p) in normalize(quote) for p in parts):
             continue
         if field in {"track_number", "year"}:
             if not value.isascii() or not value.isdecimal() or not 0 < int(value) <= 9999:
@@ -455,9 +462,9 @@ def _local_reference(track: ReviewTrack) -> TrackMetadata:
 
 
 def _candidate_problem(track: ReviewTrack, local: TrackMetadata, row: TrackMetadata) -> str:
-    album = normalize_artist_name(local.album)
-    candidate_album = normalize_artist_name(row.album)
-    album_hint = album or normalize_artist_name(track.assessment.album)
+    album = normalize_title(local.album)
+    candidate_album = normalize_title(row.album)
+    album_hint = album or normalize_title(track.assessment.album)
     if album_hint and candidate_album and album_hint != candidate_album:
         return f"候选来自其他专辑《{row.album}》"
     known_release = local.extra.get("netease_album_id")
@@ -503,7 +510,7 @@ def _candidate_problem(track: ReviewTrack, local: TrackMetadata, row: TrackMetad
         for r in track.candidates
         if same_album
         and r.extra.get("release_id")
-        and normalize_artist_name(r.album) == album
+        and normalize_title(r.album) == album
         and _related_titles(r.title, row.title)
         and (not local.track_number or r.track_number == local.track_number)
         and (
@@ -618,7 +625,7 @@ def _resolve_final(
         if (
             result.album
             and candidate.album
-            and normalize_artist_name(result.album) != normalize_artist_name(candidate.album)
+            and normalize_title(result.album) != normalize_title(candidate.album)
         ):
             raise fail(f"最终专辑《{result.album}》与所选候选《{candidate.album}》不符")
         rid = candidate.extra.get("release_id") or candidate.extra.get("netease_album_id")
@@ -626,8 +633,8 @@ def _resolve_final(
             rid
             and candidate.extra.get("source") == "netease"
             and result.album
-            and normalize_artist_name(candidate.album) == normalize_artist_name(result.album)
-            and normalize_artist_name(candidate.title) == normalize_artist_name(result.title)
+            and normalize_title(candidate.album) == normalize_title(result.album)
+            and normalize_title(candidate.title) == normalize_title(result.title)
             and _artist_credit_key(candidate.artist) == _artist_credit_key(result.artist)
             and (
                 not result.track_number
@@ -677,7 +684,7 @@ def _artist_credit_key(artist: str | None) -> set[str]:
 
 
 def _related_titles(left: str, right: str) -> bool:
-    left, right = normalize_artist_name(left), normalize_artist_name(right)
+    left, right = normalize_title(left), normalize_title(right)
     if not left or not right:
         return False
     short, long = sorted((left, right), key=len)

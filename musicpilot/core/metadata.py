@@ -1,11 +1,26 @@
 from __future__ import annotations
 
 import logging
+import unicodedata
 from collections.abc import Iterable
+
+from opencc import OpenCC
 
 from musicpilot.ports.metadata import MetadataProvider, TrackMetadata
 
 logger = logging.getLogger(__name__)
+_TW2S = OpenCC("tw2s")
+
+
+def simplify_title(value: str | None) -> str:
+    if not value:
+        return ""
+    return value if value.isascii() else str(_TW2S.convert(value))
+
+
+def normalize_title(value: str | None) -> str:
+    text = unicodedata.normalize("NFKC", value or "")
+    return " ".join(simplify_title(text).casefold().split())
 
 
 class MetadataCascade:

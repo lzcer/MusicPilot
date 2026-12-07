@@ -22,6 +22,7 @@ from sqlalchemy.sql import ColumnElement
 from musicpilot.core.artist import normalize_artist_name, split_artist_credit
 from musicpilot.core.artist_directory import remap_library_path
 from musicpilot.core.defaults import DEFAULT_SEARCH_EXCLUDE_KEYWORDS
+from musicpilot.core.metadata import normalize_title
 from musicpilot.infra.db.models import (
     AlbumIdentityAnchor,
     AlbumIdentityLocation,
@@ -3380,7 +3381,7 @@ class SqlAlchemyMediaRepository:
         release_id = MediaFile.metadata_payload["extra"]["netease_album_id"].as_string()
         prefix = os.path.join(str(directory), "")
         relative_path = func.substr(MediaFile.source_path, len(prefix) + 1)
-        album_key = normalize_artist_name(album)
+        album_key = normalize_title(album)
         async with self.database.session() as session:
             rows = await session.execute(
                 select(
@@ -3401,7 +3402,7 @@ class SqlAlchemyMediaRepository:
                 )
                 for path, title, artist, name, number, rid in rows
                 if title and Path(path).parent == directory
-                and normalize_artist_name(name) == album_key
+                and normalize_title(name) == album_key
             )
 
     async def list_media_files(self) -> list[MediaFile]:

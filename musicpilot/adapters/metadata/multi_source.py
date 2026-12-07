@@ -14,6 +14,7 @@ import httpx
 from opencc import OpenCC
 
 from musicpilot.adapters.metadata.album_tracks import AlbumSource, lookup_album_tracks
+from musicpilot.core.metadata import normalize_title
 from musicpilot.ports.metadata import TrackMetadata
 
 _OPENCC_T2S = OpenCC("t2s")
@@ -351,7 +352,7 @@ class MultiSourceMusicProvider:
     async def _netease_release_tracks(
         self, album: str, siblings: tuple[TrackMetadata, ...],
     ) -> tuple[TrackMetadata, ...]:
-        album_key = _normalize_source_text(album)
+        album_key = _source_title_key(album)
         known_ids = {
             rid for track in siblings if (rid := _positive_int(track.extra.get("netease_album_id")))
         }
@@ -370,7 +371,7 @@ class MultiSourceMusicProvider:
                 continue
             release_ids = dict.fromkeys(
                 rid for row in albums if isinstance(row, dict)
-                and _normalize_source_text(row.get("name")) == album_key
+                and _source_title_key(row.get("name")) == album_key
                 and (rid := _positive_int(row.get("id")))
             )
             matches = []
@@ -385,18 +386,18 @@ class MultiSourceMusicProvider:
         anchors = dict.fromkeys((t.title, t.artist, t.track_number) for t in siblings if t.artist)
         for title, artist, number in list(anchors)[:2]:
             songs = await self._fetch_id3_by_title("netease", title, artist)
-            title_key, artist_key = _normalize_source_text(title), _normalize_source_text(artist)
+            title_key, artist_key = _source_title_key(title), _source_artist_key(artist)
             ids = {
                 song.netease_album_id for song in songs if song.netease_album_id
-                and _normalize_source_text(song.album) == album_key
-                and _normalize_source_text(song.name) == title_key
-                and _normalize_source_text(song.artist) == artist_key
+                and _source_title_key(song.album) == album_key
+                and _source_title_key(song.name) == title_key
+                and _source_artist_key(song.artist) == artist_key
             }
             if len(ids) == 1:
                 tracks = await self._netease_album_tracks(ids.pop(), album_key)
                 if any(
-                    _normalize_source_text(track.title) == title_key
-                    and _normalize_source_text(track.artist) == artist_key
+                    _source_title_key(track.title) == title_key
+                    and _source_artist_key(track.artist) == artist_key
                     and (not number or track.track_number == number)
                     for track in tracks
                 ):
@@ -425,7 +426,7 @@ class MultiSourceMusicProvider:
         release = data.get("album")
         if (
             not isinstance(release, dict) or _positive_int(release.get("id")) != release_id
-            or _normalize_source_text(release.get("name")) != album_key
+            or _source_title_key(release.get("name")) != album_key
         ):
             return ()
         album_artists = release.get("artists") or [release.get("artist")]
@@ -664,10 +665,21 @@ def _matched_songs(
     return tuple(item[2] for item in matched[:limit])
 
 
-def _match_score(left: str | None, right: str | None) -> int:
+def _source_title_key(value: str | None) -> str:
+    return normalize_title(str(value or "")).replace(" ", "")
+
+
+def _source_artist_key(value: str | None) -> str:
+    text = str(value or "").lower().replace(" ", "")
+    return _OPENCC_T2S.convert(text)
+
+
+def _match_score(
+    left: str | None, right: str | None, key: Callable[[str | None], str] = _source_title_key,
+) -> int:
     try:
-        left_value = _normalize_source_text(left)
-        right_value = _normalize_source_text(right)
+        left_value = key(left)
+        right_value = key(right)
         if not left_value or not right_value:
             return 0
         if left_value == right_value:
@@ -684,13 +696,8 @@ def _match_artist(left: str | None, right: str | None) -> int:
         return 0
     if "," in right:
         artists = right.split(",")
-        return sum(_match_score(left, item.replace(" ", "")) for item in artists[:2])
-    return _match_score(left, right)
-
-
-def _normalize_source_text(value: str | None) -> str:
-    text = str(value or "").lower().replace(" ", "")
-    return _OPENCC_T2S.convert(text)
+        return sum(_match_score(left, item, _source_artist_key) for item in artists[:2])
+    return _match_score(left, right, _source_artist_key)
 
 
 def _netease_credit(artists: object) -> str | None:

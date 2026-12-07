@@ -7,6 +7,7 @@ import httpx
 
 from musicpilot.adapters.music_platforms.qq_music import QQMusicDiscoveryAdapter, qq_album_artwork
 from musicpilot.core.artist import normalize_artist_name, split_artist_credit
+from musicpilot.core.metadata import normalize_title
 from musicpilot.ports.metadata import TrackMetadata
 
 AlbumSource = Literal["qmusic", "kuwo", "migu"]
@@ -87,11 +88,12 @@ async def lookup_album_tracks(
         albums = data["albumResultData"].get("result") or []
         keys = ("id", "name", "singer")
     id_key, name_key, artist_key = keys
+    album_key = normalize_title(album)
     matches = [
         row
         for row in albums
         if row.get(id_key)
-        and normalize_artist_name(row.get(name_key)) == normalize_artist_name(album)
+        and normalize_title(row.get(name_key)) == album_key
     ]
     if artist:
         credited = [
@@ -169,7 +171,7 @@ async def lookup_album_tracks(
                 if not listing.get("hasNext"):
                     break
                 page += 1
-        if normalize_artist_name(name) != normalize_artist_name(album):
+        if normalize_title(name) != album_key:
             continue
         for row in rows:
             title = (
