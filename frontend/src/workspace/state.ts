@@ -15,6 +15,7 @@ import type {
   MediaClearMode,
   MediaFile,
   ManualOrganizeTarget,
+  ManualOrganizeProgress,
   TrackMetadata,
   FileEntry,
   FileRootType,
@@ -293,6 +294,7 @@ export function createWorkspaceState(actions: WorkspaceActions) {
   const mediaMetadataSearchDialog = ref(false)
 
   const mediaManualSubmitting = ref(false)
+  const manualOrganizeProgress = ref<ManualOrganizeProgress | null>(null)
 
   const mediaMetadataSearching = ref(false)
 
@@ -1374,6 +1376,7 @@ export function createWorkspaceState(actions: WorkspaceActions) {
     mediaManualDialog,
     mediaMetadataSearchDialog,
     mediaManualSubmitting,
+    manualOrganizeProgress,
     mediaMetadataSearching,
     manualOrganizeTarget,
     manualMetadataSearchQuery,

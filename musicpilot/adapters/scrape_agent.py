@@ -20,6 +20,7 @@ from musicpilot.adapters.metadata.album_tracks import AlbumSource
 from musicpilot.core.artist import normalize_artist_name, split_artist_credit
 from musicpilot.core.metadata import normalize_title, simplify_title
 from musicpilot.core.scrape_evidence import PerformerResolver, TrackEvidence, read_track_evidence
+from musicpilot.core.scrape_progress import report_scrape_stage
 from musicpilot.core.scrape_review import (
     ScrapeReview,
     TagField,
@@ -238,6 +239,7 @@ class ScrapeAgent:
             self._batch_assessor,
             {**settings, "tracks": list(raw.values())},
             report_service_error=True,
+            stream_stage="核对本地标签",
         )
         assessments = _by_file_id(first.tracks, readable, TrackAssessment, "初审")
         pending: dict[int, ReviewTrack] = {}
@@ -327,7 +329,8 @@ class ScrapeAgent:
                 item["local"] = {**original, "assessment": assessment.model_dump()}
             tracks.append(item)
         final = await invoke(
-            finalizer, {**settings, "tracks": tracks}, recursion_limit=32, report_service_error=True
+            finalizer, {**settings, "tracks": tracks}, recursion_limit=32,
+            report_service_error=True, stream_stage="生成标签",
         )
         finals = _by_file_id(final.tracks, pending, TrackFinalTags, "终审")
         for key, track in pending.items():
@@ -372,6 +375,7 @@ class ReviewLookups:
         try:
             async with self.locks.setdefault(key, asyncio.Lock()):
                 if key not in self.cache:
+                    report_scrape_stage("正在查询在线元数据")
                     if source == "songs":
                         rows = tuple(await self.agent.lookup(title, artist, album))
                     elif source == "netease":

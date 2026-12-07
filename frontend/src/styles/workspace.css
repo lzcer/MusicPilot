@@ -580,13 +580,24 @@
 }
 
 .manual-source-path {
-  background: rgba(var(--v-theme-on-surface), 0.05);
-  border-radius: 8px;
-  color: rgba(var(--v-theme-on-surface), 0.72);
+  flex-shrink: 0;
+  max-height: 120px;
+  overflow-y: auto;
+  padding: 14px 16px;
+  border: 1px solid var(--mp-border);
+  border-radius: 12px;
+  background: var(--mp-surface-soft);
+  color: var(--mp-text-muted);
   font-size: 13px;
   line-height: 20px;
   overflow-wrap: anywhere;
-  padding: 10px 12px;
+}
+
+.manual-source-label {
+  display: block;
+  margin-bottom: 6px;
+  font-size: 12px;
+  font-weight: 600;
 }
 
 .manual-organize-card {

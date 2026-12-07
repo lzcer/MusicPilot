@@ -31,7 +31,7 @@ from weakref import WeakValueDictionary
 
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from opencc import OpenCC
 from pydantic import TypeAdapter
 from sqlalchemy.exc import IntegrityError
@@ -124,6 +124,7 @@ from musicpilot.core.events import NotifyEvent, SearchEvent, SearchResult
 from musicpilot.core.metadata import MetadataCascade
 from musicpilot.core.pipeline import MusicPipeline
 from musicpilot.core.processor import MediaProcessor
+from musicpilot.core.scrape_progress import ScrapeProgress, report_scrape_stage, track_manual_scrape
 from musicpilot.core.scrape_review import AiSettings, ScrapeReview, TorrentAiReviewError
 from musicpilot.core.scraping import (
     AUDIO_EXTENSIONS,
@@ -211,6 +212,7 @@ from musicpilot.infra.api.schemas import (
     LogEntryResponse,
     LoginRequest,
     LoginResponse,
+    ManualOrganizeAccepted,
     MediaBulkDeleteFailure,
     MediaBulkDeleteRequest,
     MediaBulkDeleteResponse,
@@ -1342,12 +1344,64 @@ class DownloadFinalizeLibraryExecutor:
         )
 
 
+class MediaRetryExecutor:
+    def __init__(self, state: AppState) -> None:
+        self.state = state
+
+    async def execute(self, task: SystemTask) -> TaskExecutionResult:
+        payload = task.payload or {}
+        config = scraping_config_from_payload(await self.state.repository.get_system_settings())
+        if not config.enabled:
+            raise ValueError("请先在刮削设置中开启刮削")
+        with track_manual_scrape(
+            self.state.manual_scrape_progress, task.id, len(payload["source_files"])
+        ) as progress:
+            records = []
+            for media_id, path in payload["retry_records"].items():
+                media = await self.state.repository.get_media_file(int(media_id))
+                if media is None or media.source_path != path:
+                    raise ValueError(f"整理记录已删除或源文件已变更：{path}")
+                records.append(media)
+            source_files = tuple(dict.fromkeys(Path(media.source_path) for media in records))
+            await _check_media_retry_sources(source_files)
+
+            summaries = []
+            for group in payload["reviewed_groups"]:
+                paths = {int(key): Path(path) for key, path in group["items"].items()}
+                progress.current_file = ""
+                progress.set_stage("等待重试已审核的文件")
+                total = progress.total_files
+                summary = await _retry_reviewed_media(
+                    self.state, group["task_id"], group["torrent_hash"], paths, progress,
+                )
+                progress.total_files = total - len(paths) + summary.source_files
+                summaries.append(summary)
+            if source_files:
+                exclude_paths: list[Path] = []
+                for media in records:
+                    progress.current_file = Path(media.source_path).name
+                    progress.set_stage("正在准备重试")
+                    exclude_paths.extend(
+                        await _prepare_media_record_reorganize(self.state, media, config)
+                    )
+                progress.current_file = ""
+                summaries.append(await _scrape_manual_source_files(
+                    self.state, config, f"retry {len(source_files)} files", source_files,
+                    exclude_library_paths=tuple(dict.fromkeys(exclude_paths)),
+                ))
+        return TaskExecutionResult(result=MediaRetryResponse(
+            total=payload["record_count"],
+            source_files=sum(item.source_files for item in summaries),
+            failed_files=sum(item.failed_files for item in summaries),
+        ).model_dump())
+
+
 class ManualScrapeExecutor:
     def __init__(self, state: AppState) -> None:
         self.state = state
 
-    async def execute(self, task: object) -> TaskExecutionResult:
-        payload = getattr(task, "payload", {}) or {}
+    async def execute(self, task: SystemTask) -> TaskExecutionResult:
+        payload = task.payload or {}
         task_name = str(payload.get("task_name") or "manual")
         source_files = tuple(
             Path(item) for item in payload.get("source_files", []) if isinstance(item, str) and item
@@ -1356,23 +1410,41 @@ class ManualScrapeExecutor:
         contextual_metadata = _contextual_metadata_by_source_file(
             payload.get("contextual_metadata")
         )
-        exclude_library_paths = _paths_from_payload(payload.get("exclude_library_paths"))
         if not source_files:
             raise ValueError("Manual scrape task payload is incomplete.")
         settings_payload = await self.state.repository.get_system_settings()
         config = scraping_config_from_payload(settings_payload)
         if not config.enabled:
             raise RuntimeError("Scraping is disabled.")
-        summary = await _scrape_manual_source_files(
-            self.state,
-            config,
-            task_name,
-            source_files,
-            manual_metadata=manual_metadata,
-            contextual_metadata=contextual_metadata,
-            exclude_library_paths=exclude_library_paths,
-            use_task_manager=False,
-        )
+        with track_manual_scrape(
+            self.state.manual_scrape_progress, task.id, len(source_files)
+        ):
+            missing = await asyncio.to_thread(
+                lambda: next((path for path in source_files if not path.is_file()), None)
+            )
+            if missing is not None:
+                raise ValueError(f"源文件不存在：{missing.name}")
+            if "exclude_library_paths" in payload:
+                exclude_paths = _paths_from_payload(payload["exclude_library_paths"])
+            elif (media_id := payload.get("media_id")) is not None:
+                media = await self.state.repository.get_media_file(media_id)
+                if media is None:
+                    raise ValueError("整理记录已不存在")
+                if Path(media.source_path) != source_files[0]:
+                    raise ValueError("整理记录的源文件已变更")
+                exclude_paths = await _prepare_media_record_reorganize(self.state, media, config)
+            else:
+                paths: list[Path] = []
+                for path in source_files:
+                    paths.extend(await _prepare_source_file_reorganize(self.state, path, config))
+                exclude_paths = tuple(paths)
+            summary = await _scrape_manual_source_files(
+                self.state, config, task_name, source_files,
+                manual_metadata=manual_metadata,
+                contextual_metadata=contextual_metadata,
+                exclude_library_paths=exclude_paths,
+                use_task_manager=False,
+            )
         return TaskExecutionResult(result=_scraping_summary_result(summary))
 
 
@@ -1380,6 +1452,7 @@ class AppState:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.logs: deque[dict[str, str]] = deque(maxlen=500)
+        self.manual_scrape_progress: dict[int, ScrapeProgress] = {}
         self.debug_logging_enabled = False
         self.log_handler = AppLogHandler(self.logs)
         self.event_bus = EventBus()
@@ -1434,6 +1507,7 @@ class AppState:
             DownloadFinalizeLibraryExecutor(self),
         )
         self.task_executors.register("MANUAL_SCRAPE", ManualScrapeExecutor(self))
+        self.task_executors.register("MEDIA_RETRY", MediaRetryExecutor(self))
         self.scheduler = SubscriptionScheduler(
             repository=self.repository,
             interval_minutes=settings.subscription_check_interval_minutes,
@@ -4720,10 +4794,14 @@ def create_app() -> FastAPI:
             existing_tasks=existing_tasks,
         )
 
-    @app.post("/api/files/manual-organize", response_model=FileOrganizeResponse)
+    @app.post(
+        "/api/files/manual-organize", response_model=FileOrganizeResponse,
+        responses={202: {"model": ManualOrganizeAccepted}},
+    )
     async def manual_organize_source_file(
         payload: FileManualOrganizeRequest,
-    ) -> FileOrganizeResponse:
+        background: bool = False,
+    ) -> FileOrganizeResponse | JSONResponse:
         settings_payload = await state.repository.get_system_settings()
         config = scraping_config_from_payload(settings_payload)
         if not config.enabled:
@@ -4736,44 +4814,19 @@ def create_app() -> FastAPI:
         if not source_is_audio:
             raise HTTPException(status_code=404, detail="源音频文件不存在，无法手动整理。")
         metadata = _track_metadata_from_manual_payload(payload)
-        exclude_library_paths = await _prepare_source_file_reorganize(
-            state,
-            source_path,
-            config,
+        return await _submit_manual_organize(
+            state, (source_path,), f"manual metadata {source_path.name}", background,
+            {"manual_metadata": {str(source_path): [_track_metadata_payload(metadata)]}},
         )
-        try:
-            task_id = await state.task_manager.enqueue(
-                TaskCreate(
-                    task_type="MANUAL_SCRAPE",
-                    payload={
-                        "task_name": f"manual metadata {source_path.name}",
-                        "source_files": [str(source_path)],
-                        "manual_metadata": {
-                            str(source_path): [_track_metadata_payload(metadata)],
-                        },
-                        "exclude_library_paths": [str(path) for path in exclude_library_paths],
-                    },
-                    resource_keys=[_scraping_batch_resource_key("manual-scrape", (source_path,))],
-                )
-            )
-            task = await state.task_manager.wait_for_task(task_id)
-            if task.status != "SUCCEEDED":
-                raise RuntimeError(
-                    task.error_message or f"Manual scrape failed: {source_path.name}"
-                )
-        except Exception as exc:  # noqa: BLE001
-            state.add_log(
-                "metadata",
-                f"Manual metadata scraping failed for {source_path}: {exc}",
-                "ERROR",
-            )
-            raise HTTPException(status_code=502, detail=f"手动整理失败：{exc}") from exc
-        return _file_organize_response_from_task_result(task.result or {})
 
-    @app.post("/api/files/manual-organize-directory", response_model=FileOrganizeResponse)
+    @app.post(
+        "/api/files/manual-organize-directory", response_model=FileOrganizeResponse,
+        responses={202: {"model": ManualOrganizeAccepted}},
+    )
     async def manual_organize_source_directory(
         payload: FileDirectoryManualOrganizeRequest,
-    ) -> FileOrganizeResponse:
+        background: bool = False,
+    ) -> FileOrganizeResponse | JSONResponse:
         settings_payload = await state.repository.get_system_settings()
         config = scraping_config_from_payload(settings_payload)
         if not config.enabled:
@@ -4786,43 +4839,69 @@ def create_app() -> FastAPI:
         source_files = await asyncio.to_thread(_source_audio_files, root, source_dir)
         if not source_files:
             raise HTTPException(status_code=422, detail="目录中没有可整理的音频文件。")
-        artist = payload.artist.strip()
-        album = payload.album.strip()
-        contextual_metadata = infer_album_context_metadata(
-            list(source_files),
-            artist=artist,
-            album=album,
+        contextual_metadata = await asyncio.to_thread(
+            infer_album_context_metadata, list(source_files),
+            artist=payload.artist.strip(), album=payload.album.strip(),
         )
-        exclude_paths: list[Path] = []
-        for source_file in source_files:
-            exclude_paths.extend(await _prepare_source_file_reorganize(state, source_file, config))
-        try:
-            task_id = await state.task_manager.enqueue(
-                TaskCreate(
-                    task_type="MANUAL_SCRAPE",
-                    payload={
-                        "task_name": f"manual album {source_dir.name}",
-                        "source_files": [str(path) for path in source_files],
-                        "contextual_metadata": {
-                            str(path): _track_metadata_payload(item.metadata)
-                            for path, item in contextual_metadata.items()
-                        },
-                        "exclude_library_paths": [str(path) for path in exclude_paths],
-                    },
-                    resource_keys=[_scraping_batch_resource_key("manual-scrape", source_files)],
-                )
-            )
-            task = await state.task_manager.wait_for_task(task_id)
-            if task.status != "SUCCEEDED":
-                raise RuntimeError(task.error_message or f"Manual scrape failed: {source_dir.name}")
-        except Exception as exc:  # noqa: BLE001
-            state.add_log(
-                "metadata",
-                f"Manual album scraping failed for {source_dir}: {exc}",
-                "ERROR",
-            )
-            raise HTTPException(status_code=502, detail=f"目录手动整理失败：{exc}") from exc
-        return _file_organize_response_from_task_result(task.result or {})
+        return await _submit_manual_organize(
+            state, source_files, f"manual album {source_dir.name}", background,
+            {"contextual_metadata": {
+                str(path): _track_metadata_payload(item.metadata)
+                for path, item in contextual_metadata.items()
+            }},
+        )
+
+    @app.get("/api/files/manual-organize/{task_id}/progress", response_class=StreamingResponse)
+    async def manual_organize_progress(task_id: int) -> StreamingResponse:
+        task = await state.repository.get_system_task(task_id)
+        if task is None or task.task_type not in {"MANUAL_SCRAPE", "MEDIA_RETRY"}:
+            raise HTTPException(status_code=404, detail="整理任务不存在")
+
+        async def events(task: SystemTask) -> AsyncIterator[str]:
+            total = len((task.payload or {}).get("source_files", []))
+            previous = None
+            last_sent = time.monotonic()
+            while True:
+                if task.status == "SUCCEEDED":
+                    if task.task_type == "MEDIA_RETRY":
+                        result = MediaRetryResponse.model_validate(task.result).model_dump()
+                    else:
+                        result = _file_organize_response_from_task_result(
+                            task.result or {}
+                        ).model_dump()
+                    yield _sse("done", result)
+                    return
+                if task.status in {"FAILED", "INTERRUPTED"}:
+                    yield _sse("failed", {"message": task.error_message or "整理任务未完成"})
+                    return
+                progress = state.manual_scrape_progress.get(task_id)
+                if progress is not None:
+                    snapshot = dataclasses.asdict(progress)
+                elif task.status == "WAIT" or previous is None:
+                    stage = "正在排队" if task.status == "WAIT" else "正在处理"
+                    snapshot = dataclasses.asdict(ScrapeProgress(total, stage=stage))
+                else:
+                    snapshot = previous
+                if snapshot != previous:
+                    previous = snapshot
+                    yield _sse("progress", snapshot)
+                    last_sent = time.monotonic()
+                elif time.monotonic() - last_sent >= 15:
+                    yield ": keep-alive\n\n"
+                    last_sent = time.monotonic()
+
+                await asyncio.sleep(0.25 if progress is not None else 1)
+                if task_id not in state.manual_scrape_progress:
+                    updated = await state.repository.get_system_task(task_id)
+                    if updated is None:
+                        yield _sse("failed", {"message": "整理任务已不存在"})
+                        return
+                    task = updated
+
+        return StreamingResponse(
+            events(task), media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     @app.get("/api/media", response_model=MediaFilePageResponse)
     async def media_files(
@@ -4906,8 +4985,13 @@ def create_app() -> FastAPI:
         media_ids = [media.id for media in await state.repository.list_media_files()]
         return await delete_media_records(media_ids, mode)
 
-    @app.post("/api/media/retry", response_model=MediaRetryResponse)
-    async def retry_media(payload: MediaRetryRequest) -> MediaRetryResponse:
+    @app.post(
+        "/api/media/retry", response_model=MediaRetryResponse,
+        responses={202: {"model": ManualOrganizeAccepted}},
+    )
+    async def retry_media(
+        payload: MediaRetryRequest, background: bool = False,
+    ) -> MediaRetryResponse | JSONResponse:
         media_records: list[MediaFile] = []
         seen_ids: set[int] = set()
         for mid in payload.ids:
@@ -4938,48 +5022,37 @@ def create_app() -> FastAPI:
             else:
                 retry_records.append(rec)
         source_files = tuple(dict.fromkeys(Path(rec.source_path) for rec in retry_records))
-        source_file_checks = await asyncio.gather(
-            *(asyncio.to_thread(source_file.is_file) for source_file in source_files)
-        )
-        invalid_source_file = next(
-            (
-                source_file
-                for source_file, source_is_file in zip(
-                    source_files,
-                    source_file_checks,
-                    strict=True,
-                )
-                if not source_is_file
-            ),
-            None,
-        )
-        if invalid_source_file is not None:
-            raise HTTPException(
-                status_code=404,
-                detail=f"源文件不存在，无法重试：{invalid_source_file}",
-            )
-        exclude_library_paths: list[Path] = []
         try:
-            summaries = [
-                await _retry_reviewed_media(state, task_id, torrent_hash, items)
-                for (task_id, torrent_hash), items in reviewed.items()
-            ]
-            for media in retry_records:
-                exclude_library_paths.extend(
-                    await _prepare_media_record_reorganize(state, media, config)
-                )
-            if source_files:
-                summaries.append(await _scrape_manual_source_files(
-                    state, config, f"retry {len(source_files)} files", source_files,
-                    exclude_library_paths=tuple(dict.fromkeys(exclude_library_paths)),
-                ))
-        except Exception as exc:  # noqa: BLE001
+            await _check_media_retry_sources(source_files)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        try:
+            task_id = await state.task_manager.enqueue(TaskCreate(
+                task_type="MEDIA_RETRY",
+                payload={
+                    "record_count": len(media_records),
+                    "source_files": [str(path) for path in source_files] + [
+                        str(path) for items in reviewed.values() for path in items.values()
+                    ],
+                    "retry_records": {str(rec.id): rec.source_path for rec in retry_records},
+                    "reviewed_groups": [
+                        {
+                            "task_id": download_id, "torrent_hash": torrent_hash,
+                            "items": {str(key): str(path) for key, path in items.items()},
+                        }
+                        for (download_id, torrent_hash), items in reviewed.items()
+                    ],
+                },
+                resource_keys=[f"media-retry:{rec.id}" for rec in media_records],
+            ))
+            if background:
+                return JSONResponse(status_code=202, content={"task_id": task_id})
+            task = await state.task_manager.wait_for_task(task_id)
+            if task.status != "SUCCEEDED":
+                raise RuntimeError(task.error_message or "重试任务未完成")
+            return MediaRetryResponse.model_validate(task.result)
+        except Exception as exc:
             raise HTTPException(status_code=502, detail=f"重试失败：{exc}") from exc
-        return MediaRetryResponse(
-            total=len(media_records),
-            source_files=sum(summary.source_files for summary in summaries),
-            failed_files=sum(summary.failed_files for summary in summaries),
-        )
 
     @app.get("/api/media/metadata-search", response_model=MediaMetadataSearchResponse)
     async def search_media_metadata(
@@ -5006,11 +5079,15 @@ def create_app() -> FastAPI:
             results=[_track_metadata_response(item) for item in results],
         )
 
-    @app.post("/api/media/{media_id}/manual-organize", response_model=FileOrganizeResponse)
+    @app.post(
+        "/api/media/{media_id}/manual-organize", response_model=FileOrganizeResponse,
+        responses={202: {"model": ManualOrganizeAccepted}},
+    )
     async def manual_organize_media(
         media_id: int,
         payload: MediaManualOrganizeRequest,
-    ) -> FileOrganizeResponse:
+        background: bool = False,
+    ) -> FileOrganizeResponse | JSONResponse:
         media = await state.repository.get_media_file(media_id)
         if media is None:
             raise HTTPException(status_code=404, detail="Media record not found.")
@@ -5025,35 +5102,13 @@ def create_app() -> FastAPI:
         if not config.enabled:
             raise HTTPException(status_code=409, detail="请先在刮削设置中开启刮削")
         metadata = _track_metadata_from_manual_payload(payload)
-        exclude_library_paths = await _prepare_media_record_reorganize(state, media, config)
-        try:
-            task_id = await state.task_manager.enqueue(
-                TaskCreate(
-                    task_type="MANUAL_SCRAPE",
-                    payload={
-                        "task_name": f"manual metadata {source_path.name}",
-                        "source_files": [str(source_path)],
-                        "manual_metadata": {
-                            str(source_path): [_track_metadata_payload(metadata)],
-                        },
-                        "exclude_library_paths": [str(path) for path in exclude_library_paths],
-                    },
-                    resource_keys=[_scraping_batch_resource_key("manual-scrape", (source_path,))],
-                )
-            )
-            task = await state.task_manager.wait_for_task(task_id)
-            if task.status != "SUCCEEDED":
-                raise RuntimeError(
-                    task.error_message or f"Manual scrape failed: {source_path.name}"
-                )
-        except Exception as exc:  # noqa: BLE001
-            state.add_log(
-                "metadata",
-                f"Manual metadata scraping failed for {source_path}: {exc}",
-                "ERROR",
-            )
-            raise HTTPException(status_code=502, detail=f"手动整理失败：{exc}") from exc
-        return _file_organize_response_from_task_result(task.result or {})
+        return await _submit_manual_organize(
+            state, (source_path,), f"manual metadata {source_path.name}", background,
+            {
+                "manual_metadata": {str(source_path): [_track_metadata_payload(metadata)]},
+                "media_id": media_id,
+            },
+        )
 
     @app.delete("/api/media/{media_id}", status_code=204)
     async def delete_media_file(media_id: int, mode: MediaDeleteMode = "record_only") -> None:
@@ -8301,6 +8356,7 @@ async def _active_manual_file_task_sources(state: AppState) -> set[str]:
             "DIRECTORY_CAPTURE",
             "DOWNLOAD_ITEM_SCRAPE",
             "MANUAL_SCRAPE",
+            "MEDIA_RETRY",
             "MANUAL_FILE_SCRAPE",
             "FILE_ORGANIZE",
         }
@@ -8308,7 +8364,7 @@ async def _active_manual_file_task_sources(state: AppState) -> set[str]:
     sources: set[str] = set()
     for task in tasks:
         payload = task.payload if isinstance(task.payload, dict) else {}
-        if task.task_type == "MANUAL_SCRAPE":
+        if task.task_type in {"MANUAL_SCRAPE", "MEDIA_RETRY"}:
             source_files = payload.get("source_files")
             if not isinstance(source_files, list):
                 continue
@@ -9433,6 +9489,31 @@ def _raise_artist_directory_resolution_failure(summary: ScrapingSummary) -> None
     raise ArtistDirectoryResolutionError(
         failure.error_message or "歌手权威名查询或创建失败。"
     )
+
+
+async def _submit_manual_organize(
+    state: AppState, source_files: tuple[Path, ...], task_name: str,
+    background: bool, metadata: dict[str, Any],
+) -> FileOrganizeResponse | JSONResponse:
+    try:
+        task_id = await state.task_manager.enqueue(TaskCreate(
+            task_type="MANUAL_SCRAPE",
+            payload={
+                "task_name": task_name,
+                "source_files": [str(path) for path in source_files],
+                **metadata,
+            },
+            resource_keys=[_scraping_batch_resource_key("manual-scrape", source_files)],
+        ))
+        if background:
+            return JSONResponse(status_code=202, content={"task_id": task_id})
+        task = await state.task_manager.wait_for_task(task_id)
+        if task.status != "SUCCEEDED":
+            raise RuntimeError(task.error_message or "整理任务未完成")
+        return _file_organize_response_from_task_result(task.result or {})
+    except Exception as exc:
+        state.add_log("metadata", f"Manual scraping failed for {task_name}: {exc}", "ERROR")
+        raise HTTPException(status_code=502, detail=f"手动整理失败：{exc}") from exc
 
 
 def _file_organize_response_from_task_result(
@@ -12265,6 +12346,7 @@ async def _scrape_manual_source_files(
     use_task_manager: bool = True,
     source: str = "manual",
 ) -> ScrapingSummary:
+    report_scrape_stage("正在读取曲库信息")
     if not exclude_library_paths:
         try:
             await _sync_music_library_from_media_server(state)
@@ -12388,6 +12470,7 @@ async def _scrape_manual_source_files(
         f"skipped={sum(1 for item in summary.results if item.status == 'skipped')}",
     )
     if directories_migrated or any(item.status == "success" for item in summary.results):
+        report_scrape_stage("正在刷新曲库")
         await _refresh_music_library_after_change(
             state,
             f"{source} organization, task={task_name}",
@@ -12976,8 +13059,16 @@ def _download_organize_status(result: ScrapingFileResult) -> str:
     )
 
 
+async def _check_media_retry_sources(paths: tuple[Path, ...]) -> None:
+    exists = await asyncio.gather(*(asyncio.to_thread(path.is_file) for path in paths))
+    for path, is_file in zip(paths, exists, strict=True):
+        if not is_file:
+            raise FileNotFoundError(f"源文件不存在，无法重试：{path}")
+
+
 async def _retry_reviewed_media(
     state: AppState, task_id: int, torrent_hash: str, paths: dict[int, Path],
+    progress: ScrapeProgress,
 ) -> ScrapingSummary:
     record = await state.repository.get_download_task(task_id)
     if record is None or record.torrent_hash != torrent_hash:
@@ -13001,6 +13092,8 @@ async def _retry_reviewed_media(
                        if not (item.raw_payload or {}).get("ai_review")}
             config = scraping_config_from_payload(await state.repository.get_system_settings())
             if missing and config.ai_enabled:
+                progress.current_file = paths[next(iter(missing))].name if len(missing) == 1 else ""
+                progress.set_stage(f"正在重新审核 {len(missing)} 个文件")
                 files = {
                     item.id: (Path(snapshot[str(item.id)]), item.file_path)
                     for item in items if str(item.id) in snapshot
@@ -13023,13 +13116,19 @@ async def _retry_reviewed_media(
                         selected.pop(key)
                         attempted += 1
                         failed += 1
+                        progress.completed_files += 1
                     else:
                         selected[key].raw_payload = {
                             **(selected[key].raw_payload or {}), "ai_review": changes[key]
                         }
             for item_id, item in selected.items():
                 attempted += 1
+                completed = progress.completed_files
+                progress.current_file = paths[item_id].name
+                progress.set_stage("正在重试文件整理")
                 result = await _organize_reviewed_download_item(state, task, item, paths[item_id])
+                progress.completed_files = completed + 1
+                progress.current_file = ""
                 if result is None or result.status == "organize_failed":
                     failed += 1
                 elif result.status == "organized":

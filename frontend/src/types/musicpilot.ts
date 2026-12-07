@@ -265,6 +265,14 @@ export type FileOrganizeResponse = {
   skipped_files: number
 }
 
+export type ManualOrganizeProgress = {
+  stage: string
+  current_file: string
+  completed_files: number
+  total_files: number
+  ai_chunks: number
+}
+
 export type FileOrganizeEnqueueResponse = {
   source_files: number
   created_tasks: number

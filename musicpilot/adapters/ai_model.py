@@ -12,9 +12,12 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from langchain.agents.middleware import AgentMiddleware, AgentState, ModelRequest, ModelResponse
+from langchain_core.messages import AIMessageChunk
 from langchain_openai import ChatOpenAI
 from openai import APIConnectionError, APIStatusError, APITimeoutError, RateLimitError
 from pydantic import SecretStr
+
+from musicpilot.core.scrape_progress import current_scrape_progress
 
 _RATE_LIMIT_RETRIES = 3
 _SERVICE_UNAVAILABLE_RETRIES = 3
@@ -198,13 +201,27 @@ def _service_error_category(exc: APIStatusError) -> str:
 
 async def invoke(
     agent: Any, payload: dict[str, Any], *, recursion_limit: int = 6,
-    report_service_error: bool = False,
+    report_service_error: bool = False, stream_stage: str = "",
 ) -> Any:
+    inputs = {"messages": [{"role": "user", "content": json.dumps(payload, ensure_ascii=False)}]}
+    config = {"recursion_limit": recursion_limit}
     try:
-        state = await agent.ainvoke(
-            {"messages": [{"role": "user", "content": json.dumps(payload, ensure_ascii=False)}]},
-            config={"recursion_limit": recursion_limit},
-        )
+        progress = current_scrape_progress.get()
+        if progress is None or not stream_stage:
+            state = await agent.ainvoke(inputs, config=config)
+        else:
+            progress.set_stage(f"等待 AI 响应（{stream_stage}）")
+            state = {}
+            async for mode, data in agent.astream(
+                inputs, config=config, stream_mode=["messages", "values"],
+            ):
+                if mode == "values":
+                    state = data
+                elif isinstance(data[0], AIMessageChunk) and (
+                    data[0].content or data[0].tool_call_chunks
+                ):
+                    progress.stage = f"AI 正在{stream_stage}"
+                    progress.ai_chunks += 1
     except APIStatusError as exc:
         if exc.status_code == 503:
             raise ValueError("AI 模型请求失败（HTTP 503），服务暂不可用，请稍后重试") from None

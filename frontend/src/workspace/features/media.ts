@@ -1,4 +1,5 @@
-import { api, apiNoContent } from '../../api'
+import { onScopeDispose } from 'vue'
+import { api, apiNoContent, invalidateQueries } from '../../api'
 import type { WorkspaceState } from '../state'
 import type { WorkspaceActions } from '../actions'
 import type {
@@ -8,7 +9,7 @@ import type {
   TrackMetadata,
   MetadataSearchResponse,
   FileEntry,
-  FileOrganizeResponse,
+  ManualOrganizeProgress,
   MediaBulkDeleteResponse,
   MediaRetryResponse,
   PageResponse
@@ -52,11 +53,34 @@ export function createMediaActions(state: WorkspaceState, actions: WorkspaceActi
     mediaMetadataSearchDialog,
     manualOrganizeIsDirectory,
     mediaManualSubmitting,
+    manualOrganizeProgress,
     filePath,
     mediaRetrying
   } = state
 
   let listRequestId = 0
+  let manualRun: { stream?: EventSource } | null = null
+
+  function stopManualProgress() {
+    manualRun?.stream?.close()
+    manualRun = null
+    mediaManualSubmitting.value = false
+    mediaRetrying.value = false
+    manualOrganizeProgress.value = null
+  }
+
+  function backgroundManualOrganize() {
+    if (mediaRetrying.value) {
+      mediaRetryDialog.value = false
+      pendingMediaRetryIds.value = []
+    } else {
+      mediaManualDialog.value = false
+      manualOrganizeTarget.value = null
+    }
+    stopManualProgress()
+  }
+
+  onScopeDispose(stopManualProgress)
 
   async function loadMedia() {
     const requestId = ++listRequestId
@@ -333,57 +357,89 @@ export function createMediaActions(state: WorkspaceState, actions: WorkspaceActi
       actions.notify('歌手和专辑不能为空', 'warning')
       return
     }
-    mediaManualSubmitting.value = true
+    const form = manualMetadataForm.value
+    const payload = {
+      title,
+      artist: artist || null,
+      album: album || null,
+      year: form.year,
+      track_number: form.track_number,
+      lyrics: actions.trimmedInput(form.lyrics) || null,
+      cover_url: actions.trimmedInput(form.cover_url) || null,
+      extra: form.extra || {}
+    }
+    const endpoint = target.kind === 'media'
+      ? `/api/media/${target.mediaId}/manual-organize`
+      : target.kind === 'directory'
+        ? '/api/files/manual-organize-directory'
+        : '/api/files/manual-organize'
+    const body = target.kind === 'directory'
+      ? { path: target.filePath, artist, album }
+      : { ...payload, path: target.filePath }
+    await submitOrganize(endpoint, body, 'manual', target.kind !== 'media')
+  }
+
+  async function submitOrganize(
+    endpoint: string, body: object, mode: 'manual' | 'retry', refreshFiles = false
+  ) {
+    if (manualRun) return
+    const retry = mode === 'retry'
+    const label = retry ? '重试' : '手动整理'
+    mediaManualSubmitting.value = !retry
+    mediaRetrying.value = retry
+    const run: { stream?: EventSource } = {}
+    manualRun = run
     try {
-      const form = manualMetadataForm.value
-      const payload = {
-        title,
-        artist: artist || null,
-        album: album || null,
-        year: form.year,
-        track_number: form.track_number,
-        lyrics: actions.trimmedInput(form.lyrics) || null,
-        cover_url: actions.trimmedInput(form.cover_url) || null,
-        extra: form.extra || {}
+      const { task_id } = await api<{ task_id: number }>(`${endpoint}?background=true`, {
+        method: 'POST', body: JSON.stringify(body)
+      })
+      if (manualRun !== run) return
+
+      manualOrganizeProgress.value = {
+        stage: '正在连接整理进度', current_file: '', completed_files: 0, total_files: 0, ai_chunks: 0
       }
-      let result: FileOrganizeResponse
-      if (target.kind === 'media') {
-        result = await api<FileOrganizeResponse>(`/api/media/${target.mediaId}/manual-organize`, {
-          method: 'POST',
-          body: JSON.stringify(payload)
-        })
-      } else if (target.kind === 'directory') {
-        result = await api<FileOrganizeResponse>('/api/files/manual-organize-directory', {
-          method: 'POST',
-          body: JSON.stringify({
-            path: target.filePath,
-            artist,
-            album
-          })
-        })
-      } else {
-        result = await api<FileOrganizeResponse>('/api/files/manual-organize', {
-          method: 'POST',
-          body: JSON.stringify({
-            path: target.filePath,
-            ...payload
-          })
-        })
+      const stream = new EventSource(`/api/files/manual-organize/${task_id}/progress`, {
+        withCredentials: true
+      })
+      run.stream = stream
+      stream.addEventListener('progress', (event: MessageEvent<string>) => {
+        if (manualRun !== run) return
+        manualOrganizeProgress.value = JSON.parse(event.data) as ManualOrganizeProgress
+      })
+      stream.addEventListener('done', (event: MessageEvent<string>) => {
+        if (manualRun !== run) return
+        const result: Pick<MediaRetryResponse, 'source_files' | 'failed_files'> = JSON.parse(event.data)
+        backgroundManualOrganize()
+        invalidateQueries(['/api/media', '/api/files', '/api/music-library', '/api/dashboard'])
+        void loadMedia()
+        if (refreshFiles) void actions.loadFiles(filePath.value)
+        actions.notify(
+          `${label}完成：文件 ${result.source_files}，失败 ${result.failed_files}`,
+          result.failed_files ? 'warning' : 'success'
+        )
+      })
+      stream.addEventListener('failed', (event: MessageEvent<string>) => {
+        if (manualRun !== run) return
+        stopManualProgress()
+        actions.notify(JSON.parse(event.data).message || label + '失败', 'error')
+        invalidateQueries(['/api/media'])
+        void loadMedia()
+      })
+      stream.onerror = () => {
+        if (manualRun !== run) return
+        if (stream.readyState === EventSource.CLOSED) {
+          backgroundManualOrganize()
+          actions.notify('无法连接整理进度，可在系统任务中查看结果', 'warning')
+        } else if (manualOrganizeProgress.value) {
+          manualOrganizeProgress.value.stage = '进度连接中断，正在重连'
+        }
       }
-      mediaManualDialog.value = false
-      manualOrganizeTarget.value = null
-      await Promise.all([
-        loadMedia(),
-        target.kind === 'file' || target.kind === 'directory'
-          ? actions.loadFiles(filePath.value)
-          : Promise.resolve()
-      ])
-      actions.notify(`手动整理完成：文件 ${result.source_files}，失败 ${result.failed_files}`)
     } catch (error) {
-      actions.notify(error instanceof Error ? error.message : '手动整理失败', 'error')
-      await loadMedia()
-    } finally {
-      mediaManualSubmitting.value = false
+      if (manualRun === run) {
+        stopManualProgress()
+        if (retry) void loadMedia()
+      }
+      actions.notify(error instanceof Error ? error.message : label + '失败', 'error')
     }
   }
 
@@ -398,22 +454,7 @@ export function createMediaActions(state: WorkspaceState, actions: WorkspaceActi
   async function confirmRetryMedia() {
     const ids = [...pendingMediaRetryIds.value]
     if (!ids.length) return
-    mediaRetrying.value = true
-    try {
-      const result = await api<MediaRetryResponse>('/api/media/retry', {
-        method: 'POST',
-        body: JSON.stringify({ ids })
-      })
-      pendingMediaRetryIds.value = []
-      mediaRetryDialog.value = false
-      await loadMedia()
-      actions.notify(`重试完成：${result.source_files} 个文件已处理，${result.failed_files} 个失败`)
-    } catch (error) {
-      actions.notify(error instanceof Error ? error.message : '重试失败', 'error')
-      await loadMedia()
-    } finally {
-      mediaRetrying.value = false
-    }
+    await submitOrganize('/api/media/retry', { ids }, 'retry')
   }
 
   return {
@@ -432,6 +473,7 @@ export function createMediaActions(state: WorkspaceState, actions: WorkspaceActi
     searchManualMetadata,
     selectManualMetadata,
     confirmManualOrganize,
+    backgroundManualOrganize,
     retrySelectedMedia,
     confirmRetryMedia
   }

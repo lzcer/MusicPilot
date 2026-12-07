@@ -242,6 +242,7 @@ export function createFormattingActions(state: WorkspaceState, actions: Workspac
         DOWNLOAD_TORRENT_SCRAPE: '种子 AI 刮削',
         DOWNLOAD_TORRENT_ORGANIZE: '种子整理',
         MANUAL_FILE_SCRAPE: '文件元数据刮削',
+        MEDIA_RETRY: '整理记录重试',
         FILE_ORGANIZE: '文件整理',
         DOWNLOAD_REFRESH_LIBRARY: '曲库刷新',
         DOWNLOAD_FINALIZE_LIBRARY: '曲库收尾',

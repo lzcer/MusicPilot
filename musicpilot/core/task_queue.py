@@ -17,6 +17,7 @@ SCRAPE_WORKER_TASK_TYPES = frozenset(
         "DOWNLOAD_TORRENT_SCRAPE",
         "MANUAL_FILE_SCRAPE",
         "MANUAL_SCRAPE",
+        "MEDIA_RETRY",
     }
 )
 

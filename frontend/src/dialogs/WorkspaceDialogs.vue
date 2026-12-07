@@ -38,6 +38,7 @@ const MediaClearDialog = defineAsyncComponent(() => import('./MediaClearDialog.v
 const MediaClearConfirmDialog = defineAsyncComponent(() => import('./MediaClearConfirmDialog.vue'))
 const MediaRetryDialog = defineAsyncComponent(() => import('./MediaRetryDialog.vue'))
 const MediaManualDialog = defineAsyncComponent(() => import('./MediaManualDialog.vue'))
+const MediaOrganizeProgressDialog = defineAsyncComponent(() => import('./MediaOrganizeProgressDialog.vue'))
 const MediaMetadataSearchDialog = defineAsyncComponent(
   () => import('./MediaMetadataSearchDialog.vue')
 )
@@ -78,6 +79,8 @@ const {
   mediaClearConfirmDialog,
   mediaRetryDialog,
   mediaManualDialog,
+  mediaRetrying,
+  mediaManualSubmitting,
   mediaMetadataSearchDialog,
   fileDetailDialog,
   fileOrganizeDialog,
@@ -117,8 +120,9 @@ const {
   <MediaDeleteAllConfirmDialog v-if="mediaDeleteAllConfirmDialog" />
   <MediaClearDialog v-if="mediaClearDialog" />
   <MediaClearConfirmDialog v-if="mediaClearConfirmDialog" />
-  <MediaRetryDialog v-if="mediaRetryDialog" />
-  <MediaManualDialog v-if="mediaManualDialog" />
+  <MediaOrganizeProgressDialog v-if="mediaRetrying || mediaManualSubmitting" />
+  <MediaRetryDialog v-else-if="mediaRetryDialog" />
+  <MediaManualDialog v-else-if="mediaManualDialog" />
   <MediaMetadataSearchDialog v-if="mediaMetadataSearchDialog" />
   <FileDetailDialog v-if="fileDetailDialog" />
   <FileOrganizeDialog v-if="fileOrganizeDialog" />

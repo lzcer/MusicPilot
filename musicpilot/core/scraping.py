@@ -18,6 +18,7 @@ from opencc import OpenCC
 
 from musicpilot.core.artist import ArtistService, split_artist_credit
 from musicpilot.core.metadata import MetadataCascade, simplify_title
+from musicpilot.core.scrape_progress import current_scrape_progress, report_scrape_stage
 from musicpilot.core.scrape_review import (
     AiSettings,
     ReviewBatch,
@@ -424,6 +425,11 @@ class LocalMusicScraper:
             if source_files is None
             else await asyncio.to_thread(_input_audio_files, source_files)
         )
+        progress = current_scrape_progress.get()
+        if progress:
+            if source_files is not None:
+                progress.total_files += len(audio_files) - len(source_files)
+            progress.set_stage("正在识别音频文件")
         if not audio_files:
             return ScrapingSummary()
 
@@ -458,6 +464,7 @@ class LocalMusicScraper:
             path.expanduser().resolve(): review for path, review in reviewed_metadata.items()
         }
         if preload_metadata and not config.ai_enabled and saved_reviews is None:
+            report_scrape_stage("正在准备曲目元数据")
             lookup_completed_paths.update(
                 await self._preload_metadata_candidates(
                     audio_files,
@@ -470,6 +477,9 @@ class LocalMusicScraper:
             )
 
         for source_file in audio_files:
+            if progress:
+                progress.current_file = source_file.name
+                progress.set_stage("等待处理文件")
             album_leases: list[AlbumIdentityLease] = []
             try:
                 async def run_file(
@@ -533,10 +543,14 @@ class LocalMusicScraper:
                 moved_files += moved
                 if on_file_result is not None:
                     await on_file_result(result)
+                if progress:
+                    progress.completed_files += 1
+                    progress.current_file = ""
             finally:
                 for lease in reversed(album_leases):
                     await lease.release()
 
+        report_scrape_stage("正在整理专辑封面")
         await self._organize_album_covers(config, tuple(results))
 
         return ScrapingSummary(
@@ -880,6 +894,7 @@ class LocalMusicScraper:
         updated_files = 0
         moved_files = 0
         use_ai = review is not None or (config.ai_enabled and forced_metadata is None)
+        report_scrape_stage("正在读取曲目标签")
         source_metadata = await asyncio.to_thread(
             read_track_metadata, source_file, fallback_title=False
         )
@@ -981,6 +996,7 @@ class LocalMusicScraper:
             _variant_evidence_text(input_variant_signature),
         )
         if forced_metadata is not None:
+            report_scrape_stage("正在校验手动元数据")
             metadata = _merge_metadata(source_metadata, forced_metadata)
             candidate_count = 1
             candidate_stage = "manual_metadata"
@@ -1381,6 +1397,7 @@ class LocalMusicScraper:
                     metadata,
                     missing_before,
                 )
+        report_scrape_stage("正在整理文件")
         writes_tags = should_write_tags or bool(metadata_gain)
         if tag_writer is None and writes_tags:
             logger.info(
@@ -1606,6 +1623,7 @@ class LocalMusicScraper:
 
         try:
             if writes_tags:
+                report_scrape_stage("正在写入标签")
                 assert tag_writer is not None
                 if review is not None:
                     optional_fields = tuple(

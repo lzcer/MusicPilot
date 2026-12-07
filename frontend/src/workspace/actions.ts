@@ -143,6 +143,7 @@ export interface WorkspaceActions {
   searchManualMetadata(): Promise<void>
   selectManualMetadata(metadata: TrackMetadata): void
   confirmManualOrganize(): Promise<void>
+  backgroundManualOrganize(): void
   retrySelectedMedia(): void
   confirmRetryMedia(): Promise<void>
   loadFiles(path?: string): Promise<void>

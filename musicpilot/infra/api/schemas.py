@@ -405,6 +405,10 @@ class FileOrganizeEnqueueResponse(BaseModel):
     existing_tasks: int
 
 
+class ManualOrganizeAccepted(BaseModel):
+    task_id: int
+
+
 class FileManualOrganizeRequest(BaseModel):
     path: str = Field(min_length=1)
     title: str = Field(min_length=1)

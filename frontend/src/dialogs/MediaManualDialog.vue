@@ -3,7 +3,6 @@ import { useWorkspace } from '../workspace'
 
 const {
   mediaManualDialog,
-  mediaManualSubmitting,
   mediaMetadataSearching,
   manualOrganizeTarget,
   manualMetadataSearchQuery,
@@ -79,10 +78,10 @@ const {
       </v-card-text>
       <v-card-actions class="manual-organize-actions">
         <v-spacer />
-        <v-btn variant="text" :disabled="mediaManualSubmitting" @click="mediaManualDialog = false">
+        <v-btn variant="text" @click="mediaManualDialog = false">
           取消
         </v-btn>
-        <v-btn color="primary" variant="flat" :loading="mediaManualSubmitting" @click="confirmManualOrganize">
+        <v-btn color="primary" variant="flat" @click="confirmManualOrganize">
           确认整理
         </v-btn>
       </v-card-actions>
@@ -98,22 +97,6 @@ const {
 }
 .manual-organize-body {
   gap: 20px;
-}
-.manual-source-path {
-  flex-shrink: 0;
-  max-height: 120px;
-  overflow-y: auto;
-  padding: 14px 16px;
-  border: 1px solid var(--mp-border);
-  border-radius: 12px;
-  background: var(--mp-surface-soft);
-  color: var(--mp-text-muted);
-}
-.manual-source-label {
-  display: block;
-  margin-bottom: 6px;
-  font-size: 12px;
-  font-weight: 600;
 }
 .manual-metadata-grid {
   grid-template-columns: repeat(2, minmax(0, 1fr));

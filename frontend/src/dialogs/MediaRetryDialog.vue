@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { useWorkspace } from '../workspace'
 
-const { mediaRetrying, mediaRetryDialog, pendingMediaRetryLabel, confirmRetryMedia } =
+const { mediaRetryDialog, pendingMediaRetryLabel, confirmRetryMedia } =
   useWorkspace()
 </script>
 
@@ -13,7 +13,6 @@ const { mediaRetrying, mediaRetryDialog, pendingMediaRetryLabel, confirmRetryMed
         <v-spacer />
         <v-btn
           variant="text"
-          :disabled="mediaRetrying"
           @click="mediaRetryDialog = false"
         >
           取消
@@ -21,7 +20,6 @@ const { mediaRetrying, mediaRetryDialog, pendingMediaRetryLabel, confirmRetryMed
         <v-btn
           color="primary"
           variant="tonal"
-          :loading="mediaRetrying"
           @click="confirmRetryMedia"
         >
           确认重试
