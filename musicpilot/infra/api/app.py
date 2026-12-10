@@ -44,7 +44,10 @@ from musicpilot.adapters.bots import (
     TelegramDashboard,
     TelegramDownloadTask,
     TelegramHttpNotifier,
+    TelegramLibraryStatistics,
     TelegramMusicServiceUser,
+    TelegramPlayFrequencyArtist,
+    TelegramPlayFrequencySong,
     TelegramPlaylist,
     TelegramPlaylistSyncSummary,
 )
@@ -231,6 +234,9 @@ from musicpilot.infra.api.schemas import (
     MetadataSearchResponse,
     MetadataSiteSearchRequest,
     MetadataSiteSearchResponse,
+    MusicLibraryPlayFrequencyArtistPageResponse,
+    MusicLibraryPlayFrequencySongPageResponse,
+    MusicLibraryStatisticsResponse,
     MusicLibraryStatsResponse,
     MusicLibraryTrackPageResponse,
     MusicLibraryTrackResponse,
@@ -1903,6 +1909,32 @@ class AppState:
             tasks_failed=int(tasks["failed"]),
         )
 
+    async def telegram_library_statistics(self) -> TelegramLibraryStatistics:
+        statistics = await self.repository.get_music_library_statistics()
+        return TelegramLibraryStatistics(
+            songs=statistics["songs"],
+            albums=statistics["albums"],
+            artists=statistics["artists"],
+            play_count=statistics["play_count"],
+            play_duration_seconds=statistics["play_duration_seconds"],
+            play_frequency_songs=tuple(
+                TelegramPlayFrequencySong(
+                    title=item["title"],
+                    artist=item.get("artist"),
+                    album=item.get("album"),
+                    play_count=item["play_count"],
+                )
+                for item in statistics["play_frequency_songs"]
+            ),
+            play_frequency_artists=tuple(
+                TelegramPlayFrequencyArtist(
+                    name=item["name"],
+                    play_count=item["play_count"],
+                )
+                for item in statistics["play_frequency_artists"]
+            ),
+        )
+
     async def telegram_playlists(self) -> list[TelegramPlaylist]:
         return [
             TelegramPlaylist(
@@ -2096,6 +2128,7 @@ class AppState:
                 submit_download=self.submit_telegram_download,
                 list_active_downloads=self.telegram_active_downloads,
                 dashboard=self.telegram_dashboard,
+                library_statistics=self.telegram_library_statistics,
                 list_playlists=self.telegram_playlists,
                 preview_playlist=self.preview_telegram_playlist,
                 import_playlist=self.import_telegram_playlist,
@@ -5148,16 +5181,55 @@ def create_app() -> FastAPI:
             query=_optional_string(q),
             artist_id=artist_id,
         )
+        statistics = await state.repository.get_music_library_statistics()
         return MusicLibraryTrackPageResponse(
             items=[_music_library_track_response(item) for item in rows],
             total=total,
             page=page,
             page_size=page_size,
             stats=MusicLibraryStatsResponse(
-                songs=total,
-                albums=albums,
-                artists=artists,
+                **{**statistics, "songs": total, "albums": albums, "artists": artists},
             ),
+        )
+
+    @app.get("/api/music-library/statistics", response_model=MusicLibraryStatisticsResponse)
+    async def music_library_statistics() -> MusicLibraryStatisticsResponse:
+        return MusicLibraryStatisticsResponse(
+            **await state.repository.get_music_library_statistics()
+        )
+
+    @app.get(
+        "/api/music-library/statistics/frequency/songs",
+        response_model=MusicLibraryPlayFrequencySongPageResponse,
+    )
+    async def music_library_play_frequency_songs(
+        page: int = Query(default=1, ge=1),
+        page_size: int = Query(default=20, ge=1, le=100),
+    ) -> MusicLibraryPlayFrequencySongPageResponse:
+        items, total = await state.repository.get_music_library_play_frequency(
+            category="songs",
+            offset=_page_offset(page, page_size),
+            limit=page_size,
+        )
+        return MusicLibraryPlayFrequencySongPageResponse(
+            items=items, total=total, page=page, page_size=page_size
+        )
+
+    @app.get(
+        "/api/music-library/statistics/frequency/artists",
+        response_model=MusicLibraryPlayFrequencyArtistPageResponse,
+    )
+    async def music_library_play_frequency_artists(
+        page: int = Query(default=1, ge=1),
+        page_size: int = Query(default=20, ge=1, le=100),
+    ) -> MusicLibraryPlayFrequencyArtistPageResponse:
+        items, total = await state.repository.get_music_library_play_frequency(
+            category="artists",
+            offset=_page_offset(page, page_size),
+            limit=page_size,
+        )
+        return MusicLibraryPlayFrequencyArtistPageResponse(
+            items=items, total=total, page=page, page_size=page_size
         )
 
     @app.post("/api/music-library/sync", response_model=MusicLibraryTrackPageResponse)
@@ -5175,15 +5247,14 @@ def create_app() -> FastAPI:
             limit=page_size,
             query=_optional_string(q),
         )
+        statistics = await state.repository.get_music_library_statistics()
         return MusicLibraryTrackPageResponse(
             items=[_music_library_track_response(item) for item in rows],
             total=total,
             page=page,
             page_size=page_size,
             stats=MusicLibraryStatsResponse(
-                songs=total,
-                albums=albums,
-                artists=artists,
+                **{**statistics, "songs": total, "albums": albums, "artists": artists},
             ),
         )
 
@@ -10433,6 +10504,15 @@ async def _sync_music_library_from_media_server(
         await state.repository.set_music_library_sync_recovery(incomplete=True)
 
         client = build_media_server_client(server)
+        playback_stats = None
+        try:
+            playback_stats = await client.get_playback_stats()
+        except Exception as exc:  # noqa: BLE001
+            state.add_log(
+                "library",
+                f"Music library playback stats unavailable: {exc}",
+                "WARNING",
+            )
         synced_at = datetime.now(UTC)
         seen_ids: set[str] = set()
         changed_track_ids: list[int] = []
@@ -10552,6 +10632,9 @@ async def _sync_music_library_from_media_server(
             f"deleted={len(deleted_track_ids)}, deletion_ms={deletion_ms:.1f}, "
             f"rss_kib={_rss_log_value(deletion_rss_kib)}",
         )
+
+        if playback_stats is not None:
+            await state.repository.update_music_library_playback_stats(playback_stats)
 
         matching_started_at = time.perf_counter()
         refresh_all = recover_full_playlist_matches or refresh_all_playlist_matches

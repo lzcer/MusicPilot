@@ -12,6 +12,7 @@ import httpx
 from musicpilot.ports.media_server import (
     MEDIA_SERVER_TRACK_PAGE_SIZE,
     MediaServerAlbum,
+    MediaServerPlaybackStats,
     MediaServerPlaylist,
     MediaServerPlaylistSyncResult,
     MediaServerTrack,
@@ -108,6 +109,40 @@ class NavidromeMediaServerClient:
                 if raw_count < MEDIA_SERVER_TRACK_PAGE_SIZE:
                     return
                 offset += MEDIA_SERVER_TRACK_PAGE_SIZE
+
+    async def get_playback_stats(self) -> MediaServerPlaybackStats:
+        async with httpx.AsyncClient(base_url=self.base_url, timeout=30) as client:
+            response = await client.get(
+                "/rest/getStarred2.view",
+                params=self._params(),
+            )
+            body = _validate_navidrome_json_response(response)
+        starred = body.get("starred2")
+        if not isinstance(starred, dict):
+            return MediaServerPlaybackStats()
+
+        starred_song_ids: list[str] = []
+        play_count_by_song_id: dict[str, int] = {}
+        for item in _payload_list(starred.get("song")):
+            song_id = _optional_string(item.get("id"))
+            if not song_id:
+                continue
+            starred_song_ids.append(song_id)
+            play_count = _optional_int(item.get("playCount"))
+            if play_count is not None:
+                play_count_by_song_id[song_id] = max(play_count, 0)
+
+        artist_names = [
+            name
+            for item in _payload_list(starred.get("artist"))
+            for name in [_optional_string(item.get("name") or item.get("artist"))]
+            if name
+        ]
+        return MediaServerPlaybackStats(
+            play_count_by_song_id=play_count_by_song_id,
+            starred_song_ids=tuple(dict.fromkeys(starred_song_ids)),
+            starred_artist_names=tuple(dict.fromkeys(artist_names)),
+        )
 
     async def get_album(self, album_id: str) -> MediaServerAlbum | None:
         if not album_id.strip():
@@ -432,3 +467,11 @@ def _optional_int(value: object) -> int | None:
         return int(value)
     except (TypeError, ValueError):
         return None
+
+
+def _payload_list(value: object) -> list[dict[str, Any]]:
+    if isinstance(value, dict):
+        return [value]
+    if isinstance(value, list):
+        return [item for item in value if isinstance(item, dict)]
+    return []

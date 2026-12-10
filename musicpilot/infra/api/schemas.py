@@ -982,10 +982,49 @@ class MusicLibraryTrackResponse(BaseModel):
     year: int | None = None
 
 
+class MusicLibraryPlayFrequencySongResponse(BaseModel):
+    id: str
+    title: str
+    artist: str | None = None
+    album: str | None = None
+    play_count: int = 0
+
+
+class MusicLibraryPlayFrequencyArtistResponse(BaseModel):
+    name: str
+    play_count: int
+
+
 class MusicLibraryStatsResponse(BaseModel):
     songs: int
     albums: int
     artists: int
+    play_count: int = 0
+    play_duration_seconds: int = 0
+    play_frequency_songs: list[MusicLibraryPlayFrequencySongResponse] = Field(
+        default_factory=list
+    )
+    play_frequency_artists: list[MusicLibraryPlayFrequencyArtistResponse] = Field(
+        default_factory=list
+    )
+
+
+class MusicLibraryStatisticsResponse(MusicLibraryStatsResponse):
+    pass
+
+
+class MusicLibraryPlayFrequencySongPageResponse(BaseModel):
+    items: list[MusicLibraryPlayFrequencySongResponse]
+    total: int
+    page: int
+    page_size: int
+
+
+class MusicLibraryPlayFrequencyArtistPageResponse(BaseModel):
+    items: list[MusicLibraryPlayFrequencyArtistResponse]
+    total: int
+    page: int
+    page_size: int
 
 
 class MusicLibraryTrackPageResponse(BaseModel):

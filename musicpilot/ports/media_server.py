@@ -29,6 +29,13 @@ class MediaServerTrackPage:
 
 
 @dataclass(frozen=True, slots=True)
+class MediaServerPlaybackStats:
+    play_count_by_song_id: dict[str, int] = field(default_factory=dict)
+    starred_song_ids: tuple[str, ...] = ()
+    starred_artist_names: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class MediaServerAlbum:
     id: str
     name: str
@@ -61,6 +68,8 @@ class MediaServerClient(Protocol):
     async def ping(self) -> None: ...
 
     def iter_track_pages(self) -> AsyncGenerator[MediaServerTrackPage, None]: ...
+
+    async def get_playback_stats(self) -> MediaServerPlaybackStats: ...
 
     async def get_album(self, album_id: str) -> MediaServerAlbum | None: ...
 

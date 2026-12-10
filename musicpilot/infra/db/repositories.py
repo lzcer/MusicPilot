@@ -46,6 +46,7 @@ from musicpilot.infra.db.models import (
     TorrentRecordItem,
 )
 from musicpilot.infra.db.session import Database
+from musicpilot.ports.media_server import MediaServerPlaybackStats
 from musicpilot.ports.metadata import TrackMetadata
 
 DEFAULT_SYSTEM_SETTINGS: dict[str, Any] = {
@@ -215,6 +216,52 @@ def _artist_search_condition(query: str) -> ColumnElement[bool]:
         Artist.normalized_name.ilike(normalized_pattern),
         Artist.id.in_(alias_artist_ids),
     )
+
+
+def _optional_nonnegative_int(value: object) -> int:
+    try:
+        return max(int(value or 0), 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _music_library_play_frequency(
+    rows: list[MusicLibraryTrack],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    songs = []
+    artist_counts: Counter[str] = Counter()
+    artist_names: dict[str, str] = {}
+    for row in rows:
+        payload = row.raw_payload if isinstance(row.raw_payload, dict) else {}
+        play_count = _optional_nonnegative_int(
+            payload.get("playCount", payload.get("play_count"))
+        )
+        if play_count <= 0:
+            continue
+        songs.append(
+            {
+                "id": row.navidrome_id,
+                "title": row.title,
+                "artist": row.artist,
+                "album": row.album,
+                "play_count": play_count,
+            }
+        )
+        for artist_name in split_artist_credit(row.artist):
+            key = normalize_artist_name(artist_name)
+            if not key:
+                continue
+            artist_counts[key] += play_count
+            artist_names.setdefault(key, artist_name)
+    songs.sort(key=lambda item: (-item["play_count"], item["title"].casefold(), item["id"]))
+    artists = [
+        {"name": artist_names[key], "play_count": count}
+        for key, count in sorted(
+            artist_counts.items(),
+            key=lambda item: (-item[1], artist_names[item[0]].casefold()),
+        )
+    ]
+    return songs, artists
 
 
 def _elapsed_ms(started_at: float) -> float:
@@ -3873,6 +3920,88 @@ class SqlAlchemyMediaRepository:
             unchanged=unchanged,
             changed_track_ids=changed_track_ids,
         )
+
+    async def update_music_library_playback_stats(
+        self,
+        stats: MediaServerPlaybackStats,
+    ) -> None:
+        starred_song_ids = set(stats.starred_song_ids)
+        starred_artist_keys = {normalize_artist_name(name) for name in stats.starred_artist_names}
+        async with self.database.session() as session:
+            result = await session.execute(select(MusicLibraryTrack))
+            rows = list(result.scalars().all())
+            for row in rows:
+                payload = dict(row.raw_payload or {})
+                if row.navidrome_id in stats.play_count_by_song_id:
+                    payload["playCount"] = max(
+                        int(stats.play_count_by_song_id[row.navidrome_id]),
+                        0,
+                    )
+                payload["starred"] = row.navidrome_id in starred_song_ids
+                artist_keys = _artist_credit_keys(row.artist or "")
+                payload["starred_artist"] = bool(artist_keys & starred_artist_keys)
+                row.raw_payload = payload
+            await session.commit()
+
+    async def get_music_library_statistics(self, *, limit: int = 5) -> dict[str, Any]:
+        async with self.database.session() as session:
+            result = await session.execute(
+                select(MusicLibraryTrack).order_by(
+                    MusicLibraryTrack.artist,
+                    MusicLibraryTrack.album,
+                    MusicLibraryTrack.title,
+                    MusicLibraryTrack.id,
+                )
+            )
+            rows = list(result.scalars().all())
+
+        albums = {
+            normalize_title(row.album)
+            for row in rows
+            if row.album and normalize_title(row.album)
+        }
+        artists = {
+            normalize_artist_name(name)
+            for row in rows
+            for name in split_artist_credit(row.artist)
+            if normalize_artist_name(name)
+        }
+        total_plays = 0
+        total_duration = 0
+        for row in rows:
+            payload = row.raw_payload if isinstance(row.raw_payload, dict) else {}
+            play_count = _optional_nonnegative_int(
+                payload.get("playCount", payload.get("play_count"))
+            )
+            duration = max(int(row.duration or 0), 0)
+            total_plays += play_count
+            total_duration += duration * play_count
+        play_frequency_songs, play_frequency_artists = _music_library_play_frequency(rows)
+        return {
+            "songs": len(rows),
+            "albums": len(albums),
+            "artists": len(artists),
+            "play_count": total_plays,
+            "play_duration_seconds": total_duration,
+            "play_frequency_songs": play_frequency_songs[:limit],
+            "play_frequency_artists": play_frequency_artists[:limit],
+        }
+
+    async def get_music_library_play_frequency(
+        self,
+        *,
+        category: str,
+        offset: int,
+        limit: int,
+    ) -> tuple[list[dict[str, Any]], int]:
+        async with self.database.session() as session:
+            result = await session.execute(select(MusicLibraryTrack))
+            rows = list(result.scalars().all())
+        songs, artists = _music_library_play_frequency(rows)
+        items = songs if category == "songs" else artists if category == "artists" else None
+        if items is None:
+            raise ValueError(f"Unsupported music library frequency category: {category}")
+        return items[offset : offset + limit], len(items)
 
     async def delete_music_library_tracks_missing_from(
         self,

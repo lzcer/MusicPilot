@@ -27,6 +27,7 @@ logger = logging.getLogger(__name__)
 TELEGRAM_BOT_COMMANDS = (
     ("downloading", "查看当前下载任务"),
     ("info", "查看 MusicPilot 概览"),
+    ("stats", "查看音乐库统计"),
     ("playlist", "查看或导入歌单"),
     ("playlist_sync", "同步系统歌单到音乐库"),
     ("musicservice_refresh", "刷新音乐服务媒体库"),
@@ -65,6 +66,31 @@ class TelegramDashboard:
 
 
 @dataclass(frozen=True, slots=True)
+class TelegramPlayFrequencySong:
+    title: str
+    artist: str | None
+    album: str | None
+    play_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class TelegramPlayFrequencyArtist:
+    name: str
+    play_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class TelegramLibraryStatistics:
+    songs: int
+    albums: int
+    artists: int
+    play_count: int
+    play_duration_seconds: int
+    play_frequency_songs: tuple[TelegramPlayFrequencySong, ...] = ()
+    play_frequency_artists: tuple[TelegramPlayFrequencyArtist, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class TelegramPlaylist:
     id: int | None
     name: str
@@ -95,6 +121,7 @@ class TelegramPlaylistSyncSummary:
 
 ActiveDownloads = Callable[[], Awaitable[list[TelegramDownloadTask]]]
 DashboardProvider = Callable[[], Awaitable[TelegramDashboard]]
+LibraryStatisticsProvider = Callable[[], Awaitable[TelegramLibraryStatistics]]
 PlaylistProvider = Callable[[], Awaitable[list[TelegramPlaylist]]]
 PlaylistPreviewer = Callable[[str], Awaitable[TelegramPlaylist]]
 PlaylistImporter = Callable[[str], Awaitable[TelegramPlaylist]]
@@ -153,6 +180,7 @@ class TelegramBotAdapter:
         submit_download: DownloadSubmitter,
         list_active_downloads: ActiveDownloads,
         dashboard: DashboardProvider,
+        library_statistics: LibraryStatisticsProvider,
         list_playlists: PlaylistProvider,
         preview_playlist: PlaylistPreviewer,
         import_playlist: PlaylistImporter,
@@ -168,6 +196,7 @@ class TelegramBotAdapter:
         self.submit_download = submit_download
         self.list_active_downloads = list_active_downloads
         self.dashboard = dashboard
+        self.library_statistics = library_statistics
         self.list_playlists = list_playlists
         self.preview_playlist = preview_playlist
         self.import_playlist = import_playlist
@@ -273,6 +302,26 @@ class TelegramBotAdapter:
             )
             logger.info(
                 "Telegram command completed: chat=%s, command=info",
+                _chat_log_label(message),
+            )
+
+        async def handle_stats(message: Message) -> None:
+            logger.info(
+                "Telegram command received: chat=%s, command=stats",
+                _chat_log_label(message),
+            )
+            try:
+                statistics = await self.library_statistics()
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("Telegram library statistics failed")
+                await message.answer(
+                    f"音乐库统计暂时不可用：{escape(_error_text(exc))}",
+                    parse_mode="HTML",
+                )
+                return
+            await message.answer(_telegram_library_statistics_text(statistics), parse_mode="HTML")
+            logger.info(
+                "Telegram command completed: chat=%s, command=stats",
                 _chat_log_label(message),
             )
 
@@ -389,6 +438,7 @@ class TelegramBotAdapter:
             authorized_chat,
         )
         self._dispatcher.message.register(handle_info, Command("info"), authorized_chat)
+        self._dispatcher.message.register(handle_stats, Command("stats"), authorized_chat)
         self._dispatcher.message.register(handle_playlist, Command("playlist"), authorized_chat)
         self._dispatcher.message.register(
             handle_musicservice_refresh,
@@ -741,7 +791,10 @@ class TelegramBotAdapter:
             session.stage = "media"
             session_id = self._session_messages[(session.chat_id, session.message_id)]
             await self._render_media(message, session_id, session)
-            await progress_message.edit_text(f"种子搜索失败：{escape(_error_text(exc))}", parse_mode="HTML")
+            await progress_message.edit_text(
+                f"种子搜索失败：{escape(_error_text(exc))}",
+                parse_mode="HTML",
+            )
             return
         if not torrents:
             session.stage = "media"
@@ -1079,6 +1132,37 @@ def _format_size(value: int | None) -> str:
 
 def _short(value: str, length: int) -> str:
     return value if len(value) <= length else f"{value[: length - 1]}…"
+
+
+def _telegram_library_statistics_text(statistics: TelegramLibraryStatistics) -> str:
+    total_seconds = max(statistics.play_duration_seconds, 0)
+    hours, remainder = divmod(total_seconds, 3600)
+    minutes = remainder // 60
+    duration = f"{hours} 小时 {minutes} 分钟" if hours else f"{minutes} 分钟"
+    lines = [
+        "<b>音乐库统计</b>",
+        "",
+        (
+            f"歌曲 {statistics.songs} · 专辑 {statistics.albums} · 歌手 {statistics.artists}"
+        ),
+        f"累计播放 {statistics.play_count} 次 · 播放总时长 {duration}",
+    ]
+    if statistics.play_frequency_songs:
+        lines.extend(("", "<b>播放频率 · 歌曲</b>"))
+        for index, song in enumerate(statistics.play_frequency_songs, start=1):
+            detail = " · ".join(value for value in (song.artist, song.album) if value)
+            suffix = f"（{detail}）" if detail else ""
+            lines.append(
+                f"{index}. {escape(_short(song.title, 100))}{escape(suffix)} · "
+                f"{song.play_count} 次播放"
+            )
+    if statistics.play_frequency_artists:
+        lines.extend(("", "<b>播放频率 · 歌手</b>"))
+        for index, artist in enumerate(statistics.play_frequency_artists, start=1):
+            lines.append(
+                f"{index}. {escape(_short(artist.name, 100))} · {artist.play_count} 次播放"
+            )
+    return "\n".join(lines)
 
 
 def _error_text(error: Exception) -> str:

@@ -1,6 +1,14 @@
 <script setup lang="ts">
+import { ref } from 'vue'
+import { api } from '../api'
 import { useWorkspace } from '../workspace'
 import MusicLibraryTracksTable from '../components/MusicLibraryTracksTable.vue'
+import type {
+  MusicLibraryPlayFrequencyArtist,
+  MusicLibraryPlayFrequencyArtistPageResponse,
+  MusicLibraryPlayFrequencySong,
+  MusicLibraryPlayFrequencySongPageResponse
+} from '../types/musicpilot'
 
 const {
   musicLibraryQuery,
@@ -14,8 +22,67 @@ const {
   loadMusicLibrary,
   applyMusicLibraryFilters,
   openLibraryDeleteDialog,
-  syncMusicLibrary
+  syncMusicLibrary,
+  notify
 } = useWorkspace()
+
+type FrequencyCategory = 'songs' | 'artists'
+const frequencyDialog = ref(false)
+const frequencyCategory = ref<FrequencyCategory>('songs')
+const frequencyPage = ref(1)
+const frequencyPageSize = ref(20)
+const frequencyTotal = ref(0)
+const frequencyLoading = ref(false)
+const frequencySongs = ref<MusicLibraryPlayFrequencySong[]>([])
+const frequencyArtists = ref<MusicLibraryPlayFrequencyArtist[]>([])
+
+function formatPlayDuration(seconds: number) {
+  const totalSeconds = Math.max(seconds || 0, 0)
+  const hours = Math.floor(totalSeconds / 3600)
+  const minutes = Math.floor((totalSeconds % 3600) / 60)
+  if (hours) return `${hours}小时${minutes}分钟`
+  return `${minutes}分钟`
+}
+
+async function loadFrequencyPage() {
+  frequencyLoading.value = true
+  try {
+    const params = new URLSearchParams({ page: String(frequencyPage.value), page_size: String(frequencyPageSize.value) })
+    if (frequencyCategory.value === 'songs') {
+      const response = await api<MusicLibraryPlayFrequencySongPageResponse>(`/api/music-library/statistics/frequency/songs?${params.toString()}`)
+      frequencySongs.value = response.items
+      frequencyArtists.value = []
+      frequencyTotal.value = response.total
+    } else {
+      const response = await api<MusicLibraryPlayFrequencyArtistPageResponse>(`/api/music-library/statistics/frequency/artists?${params.toString()}`)
+      frequencyArtists.value = response.items
+      frequencySongs.value = []
+      frequencyTotal.value = response.total
+    }
+  } catch (error) {
+    notify(error instanceof Error ? error.message : '播放频率加载失败', 'error')
+  } finally {
+    frequencyLoading.value = false
+  }
+}
+
+function openFrequencyDialog(category: FrequencyCategory) {
+  frequencyCategory.value = category
+  frequencyPage.value = 1
+  frequencyDialog.value = true
+  void loadFrequencyPage()
+}
+
+function frequencyPageChanged(page: number) {
+  frequencyPage.value = page
+  void loadFrequencyPage()
+}
+
+function frequencyPageSizeChanged(size: number) {
+  frequencyPageSize.value = size
+  frequencyPage.value = 1
+  void loadFrequencyPage()
+}
 </script>
 
 <template>
@@ -45,10 +112,57 @@ const {
         <dd>{{ musicLibraryStats?.albums ?? '—' }}</dd>
       </div>
       <div>
-        <dt>艺术家</dt>
+        <dt>歌手</dt>
         <dd>{{ musicLibraryStats?.artists ?? '—' }}</dd>
       </div>
+      <div>
+        <dt>累计播放</dt>
+        <dd>{{ musicLibraryStats?.play_count ?? '—' }}</dd>
+      </div>
+      <div class="library-duration-stat">
+        <dt>播放总时长</dt>
+        <dd>{{ musicLibraryStats ? formatPlayDuration(musicLibraryStats.play_duration_seconds) : '—' }}</dd>
+      </div>
     </dl>
+    <div class="library-frequency">
+      <v-card class="library-frequency-panel">
+        <div class="library-frequency-heading">
+          <h2>播放频率 · 歌曲</h2>
+          <v-btn size="small" variant="text" @click="openFrequencyDialog('songs')">更多</v-btn>
+        </div>
+        <v-list v-if="musicLibraryStats?.play_frequency_songs.length" density="comfortable">
+          <v-list-item
+            v-for="song in musicLibraryStats.play_frequency_songs"
+            :key="song.id"
+            :title="song.title"
+            :subtitle="[song.artist, song.album].filter(Boolean).join(' · ')"
+          >
+            <template #append>
+              <span class="frequency-count">{{ song.play_count }} 次播放</span>
+            </template>
+          </v-list-item>
+        </v-list>
+        <p v-else class="library-frequency-empty">暂无播放记录</p>
+      </v-card>
+      <v-card class="library-frequency-panel">
+        <div class="library-frequency-heading">
+          <h2>播放频率 · 歌手</h2>
+          <v-btn size="small" variant="text" @click="openFrequencyDialog('artists')">更多</v-btn>
+        </div>
+        <v-list v-if="musicLibraryStats?.play_frequency_artists.length" density="comfortable">
+          <v-list-item
+            v-for="artist in musicLibraryStats.play_frequency_artists"
+            :key="artist.name"
+            :title="artist.name"
+          >
+            <template #append>
+              <span class="frequency-count">{{ artist.play_count }} 次播放</span>
+            </template>
+          </v-list-item>
+        </v-list>
+        <p v-else class="library-frequency-empty">暂无播放记录</p>
+      </v-card>
+    </div>
     <v-card class="library-panel">
       <div class="library-search">
         <v-text-field
@@ -98,6 +212,33 @@ const {
         </v-chip>
       </div>
     </v-card>
+    <v-dialog v-model="frequencyDialog" max-width="720" scrollable>
+      <v-card class="frequency-dialog-card">
+        <v-card-title class="frequency-dialog-title">
+          <span>播放频率 · {{ frequencyCategory === 'songs' ? '歌曲' : '歌手' }}</span>
+          <v-btn icon="mdi-close" size="small" variant="text" title="关闭" @click="frequencyDialog = false" />
+        </v-card-title>
+        <v-card-text class="frequency-dialog-content">
+          <v-progress-linear v-if="frequencyLoading" indeterminate color="primary" />
+          <v-list v-if="frequencyCategory === 'songs'" density="comfortable">
+            <v-list-item v-for="(song, index) in frequencySongs" :key="song.id" :title="(frequencyPage - 1) * frequencyPageSize + index + 1 + '. ' + song.title" :subtitle="[song.artist, song.album].filter(Boolean).join(' · ')">
+              <template #append><span class="frequency-count">{{ song.play_count }} 次播放</span></template>
+            </v-list-item>
+          </v-list>
+          <v-list v-else density="comfortable">
+            <v-list-item v-for="(artist, index) in frequencyArtists" :key="artist.name" :title="(frequencyPage - 1) * frequencyPageSize + index + 1 + '. ' + artist.name">
+              <template #append><span class="frequency-count">{{ artist.play_count }} 次播放</span></template>
+            </v-list-item>
+          </v-list>
+          <p v-if="!frequencyLoading && !frequencySongs.length && !frequencyArtists.length" class="library-frequency-empty">暂无播放记录</p>
+          <div class="frequency-pagination">
+            <v-select :model-value="frequencyPageSize" :items="[20, 50, 100]" density="compact" hide-details label="每页" @update:model-value="frequencyPageSizeChanged" />
+            <v-pagination :model-value="frequencyPage" :length="Math.max(1, Math.ceil(frequencyTotal / frequencyPageSize))" density="comfortable" total-visible="5" @update:model-value="frequencyPageChanged" />
+            <v-chip variant="outlined">共 {{ frequencyTotal }} 条</v-chip>
+          </div>
+        </v-card-text>
+      </v-card>
+    </v-dialog>
   </section>
 </template>
 
@@ -132,7 +273,7 @@ const {
 }
 .library-stats {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   margin: 0;
   padding: 22px 0;
   background: rgb(var(--v-theme-surface));
@@ -146,6 +287,36 @@ const {
 .library-stats > div + div {
   border-left: 1px solid var(--mp-border);
 }
+.library-frequency {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+.library-frequency-panel {
+  min-width: 0;
+}
+.library-frequency-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 18px 20px;
+  border-bottom: 1px solid var(--mp-border);
+}
+.library-frequency-heading h2 {
+  margin: 0;
+  font-size: 16px;
+}
+.frequency-count {
+  color: var(--mp-text-muted);
+  font-size: 12px;
+}
+.library-frequency-empty {
+  margin: 0;
+  padding: 28px 20px;
+  color: var(--mp-text-muted);
+  text-align: center;
+}
 .library-stats dt {
   color: var(--mp-text-muted);
   font-size: 12px;
@@ -156,7 +327,42 @@ const {
   font-weight: 600;
   line-height: 1.2;
   font-variant-numeric: tabular-nums;
-  overflow-wrap: anywhere;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.library-duration-stat dd {
+  font-size: 20px;
+}
+.frequency-dialog-card {
+  max-height: min(86vh, 760px);
+}
+.frequency-dialog-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border-bottom: 1px solid var(--mp-border);
+}
+.frequency-dialog-content {
+  padding: 0 20px 16px;
+}
+.frequency-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 12px;
+}
+.frequency-pagination .v-select {
+  width: 100px;
+}
+@media (max-width: 900px) {
+  .library-stats {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .library-stats > div:nth-child(4) {
+    border-left: 0;
+  }
 }
 .library-panel {
   min-width: 0;
@@ -197,6 +403,18 @@ const {
   .library-stats dd {
     font-size: 22px;
   }
+  .library-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .library-stats > div:nth-child(odd) {
+    border-left: 0;
+  }
+  .library-frequency {
+    grid-template-columns: 1fr;
+  }
+  .library-duration-stat dd {
+    font-size: 18px;
+  }
   .library-search {
     padding: 16px;
     gap: 10px;
@@ -205,6 +423,10 @@ const {
     justify-content: center;
     padding: 14px 8px;
     gap: 10px;
+  }
+  .frequency-pagination {
+    flex-wrap: wrap;
+    justify-content: center;
   }
 }
 </style>

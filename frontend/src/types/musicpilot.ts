@@ -315,7 +315,27 @@ export type MusicLibraryStats = {
   songs: number
   albums: number
   artists: number
+  play_count: number
+  play_duration_seconds: number
+  play_frequency_songs: MusicLibraryPlayFrequencySong[]
+  play_frequency_artists: MusicLibraryPlayFrequencyArtist[]
 }
+
+export type MusicLibraryPlayFrequencySong = {
+  id: string
+  title: string
+  artist?: string | null
+  album?: string | null
+  play_count: number
+}
+
+export type MusicLibraryPlayFrequencyArtist = {
+  name: string
+  play_count: number
+}
+
+export type MusicLibraryPlayFrequencySongPageResponse = PageResponse<MusicLibraryPlayFrequencySong>
+export type MusicLibraryPlayFrequencyArtistPageResponse = PageResponse<MusicLibraryPlayFrequencyArtist>
 
 export type MusicLibraryTrackPageResponse = PageResponse<MusicLibraryTrack> & {
   stats: MusicLibraryStats
