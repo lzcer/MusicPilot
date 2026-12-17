@@ -47,6 +47,7 @@ export function createSettingsActions(state: WorkspaceState, actions: WorkspaceA
     playlists,
     aiForm,
     aiSaving,
+    aiTesting,
     systemForm,
     directoryMonitorStatus,
     directoryMonitorDialogContext,
@@ -624,6 +625,22 @@ export function createSettingsActions(state: WorkspaceState, actions: WorkspaceA
     ])
   }
 
+  async function testAiSettings() {
+    aiTesting.value = true
+    try {
+      const { base_url, model, api_key, use_proxy } = aiForm.value
+      const result = await api<TestResponse>('/api/settings/ai/test', {
+        method: 'POST',
+        body: JSON.stringify({ base_url, model, api_key, use_proxy })
+      })
+      actions.notify(result.message, result.ok ? 'success' : 'error')
+    } catch (error) {
+      actions.notify(error instanceof Error ? error.message : 'AI 连接测试失败', 'error')
+    } finally {
+      aiTesting.value = false
+    }
+  }
+
   async function saveAiSettings() {
     if (!Number.isSafeInteger(aiForm.value.max_concurrency) || aiForm.value.max_concurrency < 1) {
       actions.notify('最大并发请求数必须是正整数', 'error')
@@ -996,6 +1013,7 @@ export function createSettingsActions(state: WorkspaceState, actions: WorkspaceA
     openDirectoryMonitorFailureDialog,
     updateAutoOrganize,
     saveSystemSettings,
+    testAiSettings,
     saveAiSettings,
     saveAiFeatures,
     retryNativeDirectoryMonitor,

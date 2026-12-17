@@ -7,6 +7,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from musicpilot.core.network import proxy_url
 from musicpilot.ports.metadata import TrackMetadata
 
 TagField = Literal[
@@ -30,10 +31,20 @@ class AiSettings(BaseModel):
     model_config = ConfigDict(frozen=True, str_strip_whitespace=True)
 
     enabled: bool = False
+    use_proxy: bool = False
     base_url: str = "https://api.openai.com/v1"
     model: str = ""
     api_key: str = Field(default="", repr=False)
     max_concurrency: int = Field(default=2, ge=1, strict=True)
+
+
+class AiRuntimeSettings(AiSettings):
+    proxy_url: str | None = Field(default=None, exclude=True, repr=False)
+
+    @classmethod
+    def from_system(cls, saved: dict[str, Any], ai: AiSettings | None = None) -> AiRuntimeSettings:
+        ai = ai or AiSettings.model_validate(saved.get("ai") or {})
+        return cls(**ai.model_dump(), proxy_url=proxy_url(saved) if ai.use_proxy else None)
 
 
 @dataclass(frozen=True)

@@ -38,7 +38,7 @@ from sqlalchemy.exc import IntegrityError
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.routing import Route
 
-from musicpilot.adapters.ai_model import AiRequestQueue
+from musicpilot.adapters.ai_model import AiRequestQueue, check_ai_connection, validate_ai_proxy
 from musicpilot.adapters.bots import (
     TelegramBotAdapter,
     TelegramDashboard,
@@ -125,10 +125,16 @@ from musicpilot.core.discovery import DiscoveryService
 from musicpilot.core.event_bus import EventBus
 from musicpilot.core.events import NotifyEvent, SearchEvent, SearchResult
 from musicpilot.core.metadata import MetadataCascade
+from musicpilot.core.network import proxy_url as _proxy_url
 from musicpilot.core.pipeline import MusicPipeline
 from musicpilot.core.processor import MediaProcessor
 from musicpilot.core.scrape_progress import ScrapeProgress, report_scrape_stage, track_manual_scrape
-from musicpilot.core.scrape_review import AiSettings, ScrapeReview, TorrentAiReviewError
+from musicpilot.core.scrape_review import (
+    AiRuntimeSettings,
+    AiSettings,
+    ScrapeReview,
+    TorrentAiReviewError,
+)
 from musicpilot.core.scraping import (
     AUDIO_EXTENSIONS,
     AlbumIdentityLease,
@@ -1660,9 +1666,9 @@ class AppState:
             return await scraping_provider.release_tracks(album, siblings)
 
         @lru_cache(maxsize=1)
-        def agent_for(ai: AiSettings) -> ScrapeAgent:
+        def agent_for(ai: AiRuntimeSettings) -> ScrapeAgent:
             return ScrapeAgent(
-                model=ai.model, api_key=ai.api_key, base_url=ai.base_url,
+                settings=ai,
                 lookup=self.metadata_mcp.lookup, request_queue=self.ai_request_queue,
                 lookup_release=scraping_provider.release_tracks,
                 search_album=scraping_provider.search_album_tracks,
@@ -3569,28 +3575,51 @@ def create_app() -> FastAPI:
         saved = await state.repository.get_system_settings()
         return _masked_ai_settings(AiSettings.model_validate(saved.get("ai", {})))
 
+    async def resolve_ai_settings(payload: AiSettings, *, testing: bool) -> AiRuntimeSettings:
+        saved = await state.repository.get_system_settings()
+        previous = AiSettings.model_validate(saved.get("ai", {}))
+        updates = {
+            key: getattr(previous, key)
+            for key in ("max_concurrency", "use_proxy")
+            if key not in payload.model_fields_set
+        }
+        if payload.api_key == SYSTEM_SECRET_MASK:
+            if previous.api_key and payload.base_url.rstrip("/") != previous.base_url.rstrip("/"):
+                raise HTTPException(422, detail="更改 API 地址后，请重新输入 API Key。")
+            updates["api_key"] = previous.api_key
+        payload = payload.model_copy(update=updates)
+        if payload.base_url:
+            try:
+                url = httpx.URL(payload.base_url)
+            except httpx.InvalidURL:
+                url = None
+            if not url or url.scheme not in {"https", "http"} or not url.host or url.userinfo:
+                raise HTTPException(422, detail="请填写有效的 HTTP 或 HTTPS API 地址。")
+        if (testing or payload.enabled) and not (
+            payload.base_url and payload.model and payload.api_key
+        ):
+            raise HTTPException(422, detail="请填写 API 地址、模型名称和 API Key。")
+        runtime = AiRuntimeSettings.from_system(saved, payload)
+        if testing or payload.enabled:
+            try:
+                validate_ai_proxy(runtime)
+            except ValueError as exc:
+                raise HTTPException(422, detail=str(exc)) from None
+        return runtime
+
+    @app.post("/api/settings/ai/test", response_model=TestResponse)
+    async def test_ai_settings(payload: AiSettings) -> TestResponse:
+        runtime = await resolve_ai_settings(payload, testing=True)
+        try:
+            await check_ai_connection(runtime, state.ai_request_queue)
+        except ValueError as exc:
+            return TestResponse(ok=False, message=str(exc))
+        return TestResponse(ok=True, message="AI 连接成功，模型支持工具调用。")
+
     @app.put("/api/settings/ai", response_model=AiSettings)
     async def save_ai_settings(payload: AiSettings) -> AiSettings:
         async with ai_settings_lock:
-            missing_limit = "max_concurrency" not in payload.model_fields_set
-            if payload.api_key == SYSTEM_SECRET_MASK or missing_limit:
-                saved = await state.repository.get_system_settings()
-                previous = AiSettings.model_validate(saved.get("ai", {}))
-                if payload.api_key == SYSTEM_SECRET_MASK:
-                    payload = payload.model_copy(update={"api_key": previous.api_key})
-                if missing_limit:
-                    payload = payload.model_copy(
-                        update={"max_concurrency": previous.max_concurrency}
-                    )
-            if payload.base_url:
-                try:
-                    url = httpx.URL(payload.base_url)
-                except httpx.InvalidURL:
-                    url = None
-                if not url or url.scheme not in {"https", "http"} or not url.host or url.userinfo:
-                    raise HTTPException(422, detail="请填写有效的 HTTP 或 HTTPS API 地址。")
-            if payload.enabled and not (payload.base_url and payload.model and payload.api_key):
-                raise HTTPException(422, detail="启用 AI 需要填写 API 地址、模型名称和 API Key。")
+            payload = await resolve_ai_settings(payload, testing=False)
             await state.repository.save_ai_settings(payload.model_dump())
             state.ai_request_queue.set_limit(payload.max_concurrency)
             return _masked_ai_settings(payload)
@@ -9317,7 +9346,7 @@ async def _search_agent_for(state: AppState, media: MediaCandidateResponse) -> S
         "release_date": media.release_date,
     }
     return SearchAgent(
-        AiSettings.model_validate(saved["ai"]), state.metadata_mcp, target,
+        AiRuntimeSettings.from_system(saved), state.metadata_mcp, target,
         {"exclude_keywords": preferences.get("exclude_keywords"),
          "minimum_seeders": preferences.get("minimum_seeders"),
          "track_version_control": bool((saved.get("scraping") or {}).get("track_version_control"))},
@@ -14781,30 +14810,6 @@ async def _stream_temporary_file(path: Path) -> AsyncIterator[bytes]:
     finally:
         with contextlib.suppress(FileNotFoundError):
             await asyncio.to_thread(path.unlink)
-
-
-def _proxy_url(settings_payload: dict[str, object]) -> str | None:
-    proxy = settings_payload.get("proxy", {})
-    if not isinstance(proxy, dict):
-        return None
-    host = str(proxy.get("host", "")).strip()
-    if not host:
-        return None
-    port = int(proxy.get("port") or 0)
-    username = str(proxy.get("username", "")).strip()
-    password = str(proxy.get("password", "")).strip()
-    auth = ""
-    if username:
-        auth = quote(username)
-        if password:
-            auth = f"{auth}:{quote(password)}"
-        auth = f"{auth}@"
-    if host.startswith(("http://", "https://", "socks5://", "socks4://")):
-        scheme, rest = host.split("://", 1)
-        return f"{scheme}://{auth}{rest}"
-    if port:
-        return f"http://{auth}{host}:{port}"
-    return f"http://{auth}{host}"
 
 
 def _current_app_version() -> str:

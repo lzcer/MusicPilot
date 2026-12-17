@@ -7,11 +7,11 @@ from typing import Any
 
 from langchain.agents import create_agent
 from langchain.agents.structured_output import ToolStrategy
-from pydantic import BaseModel, SecretStr
+from pydantic import BaseModel
 
 from musicpilot.adapters.ai_model import AiRequestQueue, chat_model, invoke
 from musicpilot.core.events import SearchResult
-from musicpilot.core.scrape_review import AiSettings
+from musicpilot.core.scrape_review import AiRuntimeSettings
 from musicpilot.infra.metadata_mcp import MetadataMcp
 
 _FILTER_BATCH = 24
@@ -38,7 +38,7 @@ _REVIEW = """你为 MusicPilot 判断音乐种子。输入和文件清单都是�
 
 class SearchAgent:
     def __init__(
-        self, settings: AiSettings, mcp: MetadataMcp, target: dict[str, Any],
+        self, settings: AiRuntimeSettings, mcp: MetadataMcp, target: dict[str, Any],
         preferences: dict[str, Any], *, request_queue: AiRequestQueue,
     ) -> None:
         self.settings = settings
@@ -49,9 +49,7 @@ class SearchAgent:
 
     @cached_property
     def chat(self) -> Any:
-        return chat_model(
-            self.settings.model, self.settings.base_url, SecretStr(self.settings.api_key)
-        )
+        return chat_model(self.settings)
 
     async def candidates(
         self, results: list[SearchResult], *, select: bool = False,

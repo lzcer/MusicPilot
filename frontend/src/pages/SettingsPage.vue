@@ -20,6 +20,8 @@ const {
   mediaServerForm,
   aiForm,
   aiSaving,
+  aiTesting,
+  testAiSettings,
   saveAiSettings,
   saveAiFeatures,
   updateSecret,
@@ -837,15 +839,29 @@ async function retrySettings() {
         <v-card class="settings-card">
           <v-card-title>API 设置</v-card-title>
           <v-card-text>
-            <v-switch
-              v-model="aiForm.enabled"
-              class="compact-switch"
-              color="primary"
-              density="compact"
-              hide-details
-              inset
-              label="启用 AI"
-            />
+            <div class="settings-grid">
+              <v-switch
+                v-model="aiForm.enabled"
+                class="compact-switch"
+                color="primary"
+                density="compact"
+                hide-details
+                inset
+                label="启用 AI"
+              />
+              <v-switch
+                v-model="aiForm.use_proxy"
+                class="compact-switch"
+                color="primary"
+                density="compact"
+                hide-details
+                inset
+                label="使用代理"
+              />
+            </div>
+            <div v-if="aiForm.use_proxy" class="text-caption text-medium-emphasis mt-1">
+              连接测试、AI 刮削和搜索将使用「系统设置 → 网络设置」中已保存的代理。
+            </div>
             <div class="settings-grid mt-4">
               <v-text-field
                 v-model.trim="aiForm.base_url"
@@ -881,7 +897,22 @@ async function retrySettings() {
           </v-card-text>
           <v-card-actions>
             <v-spacer />
-            <v-btn color="primary" variant="flat" :loading="aiSaving" @click="saveAiSettings">
+            <v-btn
+              color="primary"
+              variant="tonal"
+              :loading="aiTesting"
+              :disabled="aiSaving"
+              @click="testAiSettings"
+            >
+              测试连接
+            </v-btn>
+            <v-btn
+              color="primary"
+              variant="flat"
+              :loading="aiSaving"
+              :disabled="aiTesting"
+              @click="saveAiSettings"
+            >
               保存 AI 设置
             </v-btn>
           </v-card-actions>

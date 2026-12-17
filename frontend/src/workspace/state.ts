@@ -755,9 +755,10 @@ export function createWorkspaceState(actions: WorkspaceActions) {
   })
 
   const aiForm = ref<AiSettings>({
-    enabled: false, base_url: '', model: '', api_key: '', max_concurrency: 2
+    enabled: false, use_proxy: false, base_url: '', model: '', api_key: '', max_concurrency: 2
   })
   const aiSaving = ref(false)
+  const aiTesting = ref(false)
 
   const systemForm = ref<SystemSettings>({
     ai_enabled: false,
@@ -1562,6 +1563,7 @@ export function createWorkspaceState(actions: WorkspaceActions) {
     musicPlatformForm,
     aiForm,
     aiSaving,
+    aiTesting,
     systemForm,
     scrapingModeOptions,
     autoOrganizeOptions,

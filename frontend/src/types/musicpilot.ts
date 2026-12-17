@@ -627,6 +627,7 @@ export type PageResponse<T> = {
 
 export type AiSettings = {
   enabled: boolean
+  use_proxy: boolean
   base_url: string
   model: string
   api_key: string

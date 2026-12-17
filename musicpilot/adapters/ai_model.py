@@ -8,9 +8,11 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC
 from email.utils import parsedate_to_datetime
+from importlib.util import find_spec
 from typing import Any
 from urllib.parse import urlsplit
 
+import httpx
 from langchain.agents.middleware import AgentMiddleware, AgentState, ModelRequest, ModelResponse
 from langchain_core.messages import AIMessageChunk
 from langchain_openai import ChatOpenAI
@@ -18,6 +20,7 @@ from openai import APIConnectionError, APIStatusError, APITimeoutError, RateLimi
 from pydantic import SecretStr
 
 from musicpilot.core.scrape_progress import current_scrape_progress
+from musicpilot.core.scrape_review import AiRuntimeSettings
 
 _RATE_LIMIT_RETRIES = 3
 _SERVICE_UNAVAILABLE_RETRIES = 3
@@ -75,7 +78,7 @@ class AiRequestQueue(AgentMiddleware[AgentState[Any], Any]):
                 return
 
     @asynccontextmanager
-    async def _slot(self, service: str) -> AsyncIterator[None]:
+    async def slot(self, service: str) -> AsyncIterator[None]:
         turn = asyncio.Event()
         self._waiting[turn] = service
         if service not in self._cooldowns:
@@ -119,7 +122,7 @@ class AiRequestQueue(AgentMiddleware[AgentState[Any], Any]):
         service_retries = 0
         transient_retried = False
         while True:
-            async with self._slot(service):
+            async with self.slot(service):
                 try:
                     return await handler(request)
                 except RateLimitError as exc:
@@ -161,13 +164,30 @@ class AiRequestQueue(AgentMiddleware[AgentState[Any], Any]):
             await asyncio.sleep(delay)
 
 
-def chat_model(model: str, base_url: str, api_key: SecretStr) -> ChatOpenAI:
-    if not model.strip() or not api_key.get_secret_value().strip():
+def validate_ai_proxy(settings: AiRuntimeSettings) -> None:
+    if not settings.use_proxy:
+        return
+    if not settings.proxy_url:
+        raise ValueError("请先在系统的网络设置中配置并保存代理地址。")
+    try:
+        url = httpx.URL(settings.proxy_url)
+    except httpx.InvalidURL:
+        raise ValueError("系统代理地址无效，请检查网络设置。") from None
+    if url.scheme == "socks5" and find_spec("socksio") is None:
+        raise ValueError("当前环境缺少 SOCKS5 支持，请更新项目依赖或改用 HTTP 代理。")
+    if url.scheme not in {"http", "https", "socks5"} or not url.host:
+        raise ValueError("请在网络设置中配置有效的 HTTP、HTTPS 或 SOCKS5 代理。")
+
+
+def chat_model(settings: AiRuntimeSettings) -> ChatOpenAI:
+    validate_ai_proxy(settings)
+    if not settings.model or not settings.api_key:
         raise ValueError("请在设置的 AI 标签页配置模型名称和 API Key")
     return ChatOpenAI(
-        model=model,
-        base_url=base_url,
-        api_key=api_key,
+        model=settings.model,
+        base_url=settings.base_url,
+        api_key=SecretStr(settings.api_key),
+        openai_proxy=settings.proxy_url or "",
         timeout=(
             _AI_CONNECT_TIMEOUT_SECONDS,
             _AI_READ_TIMEOUT_SECONDS,
@@ -197,6 +217,42 @@ def _service_error_category(exc: APIStatusError) -> str:
         ):
             return str(category)
     return type(exc).__name__
+
+
+async def check_ai_connection(settings: AiRuntimeSettings, queue: AiRequestQueue) -> None:
+    tool = {
+        "name": "ping",
+        "description": "Confirm the connection.",
+        "parameters": {"type": "object", "properties": {}},
+    }
+    try:
+        model = chat_model(settings)
+        try:
+            service = urlsplit(settings.base_url).netloc.lower()
+            async with asyncio.timeout(30), queue.slot(service):
+                probe = model.bind_tools([tool], tool_choice="any")
+                reply = await probe.ainvoke("Call ping once.")
+        finally:
+            if model.http_async_client is not None:
+                await model.http_async_client.aclose()
+            if model.http_client is not None:
+                model.http_client.close()
+    except (TimeoutError, APITimeoutError):
+        raise ValueError("AI 测试超时，请检查网络或稍后重试。") from None
+    except APIConnectionError:
+        raise ValueError("无法连接 AI 服务，请检查 API 地址、网络和代理设置。") from None
+    except APIStatusError as exc:
+        hint = {
+            401: "请检查 API Key",
+            403: "请检查 API Key 和模型访问权限",
+            404: "请检查 API 地址和模型名称",
+            429: "请检查账户配额或稍后重试",
+        }.get(exc.status_code, "请检查模型配置及工具调用支持")
+        raise ValueError(f"AI 测试失败（HTTP {exc.status_code}），{hint}。") from None
+    except Exception:
+        raise ValueError("AI 服务响应异常，请检查 API 地址和模型配置。") from None
+    if not any(call["name"] == "ping" for call in reply.tool_calls):
+        raise ValueError("已连接 AI 服务，但模型未返回有效的工具调用。")
 
 
 async def invoke(

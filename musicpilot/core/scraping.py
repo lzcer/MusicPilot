@@ -20,7 +20,7 @@ from musicpilot.core.artist import ArtistService, split_artist_credit
 from musicpilot.core.metadata import MetadataCascade, simplify_title
 from musicpilot.core.scrape_progress import current_scrape_progress, report_scrape_stage
 from musicpilot.core.scrape_review import (
-    AiSettings,
+    AiRuntimeSettings,
     ReviewBatch,
     ReviewFile,
     ScrapeReview,
@@ -179,7 +179,7 @@ class ScrapingConfig:
     classify_by: ClassifyBy = "artist"
     duplicate_handling: DuplicateHandling = "ignore"
     track_version_control: bool = False
-    ai_settings: AiSettings | None = dataclass_field(default=None, repr=False)
+    ai_settings: AiRuntimeSettings | None = dataclass_field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "required_metadata", required_tag_fields(self.required_metadata))
@@ -334,8 +334,8 @@ class LocalMusicScraper:
         self.metadata = metadata
         self.tag_writer = tag_writer
         self.artist_service = artist_service
-        self.reviewer_for: Callable[[AiSettings], ReviewFile] | None = None
-        self.batch_reviewer_for: Callable[[AiSettings], ReviewBatch] | None = None
+        self.reviewer_for: Callable[[AiRuntimeSettings], ReviewFile] | None = None
+        self.batch_reviewer_for: Callable[[AiRuntimeSettings], ReviewBatch] | None = None
         self._album_cover_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
     async def review_torrent(
@@ -2081,7 +2081,7 @@ def scraping_config_from_payload(payload: dict[str, object]) -> ScrapingConfig:
         directory_monitor_notification_delay_seconds = 10
     if duplicate_handling not in {"ignore", "overwrite", "keep_largest"}:
         duplicate_handling = "ignore"
-    ai = AiSettings.model_validate(payload.get("ai") or {})
+    ai = AiRuntimeSettings.from_system(payload)
     return ScrapingConfig(
         enabled=bool(scraping.get("enabled")),
         auto_organize=cast(AutoOrganizeMode, auto_organize),

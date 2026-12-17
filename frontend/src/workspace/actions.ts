@@ -315,6 +315,7 @@ export interface WorkspaceActions {
   openDirectoryMonitorFailureDialog(): void
   updateAutoOrganize(value: 'downloader' | 'directory'): void
   saveSystemSettings(): Promise<void>
+  testAiSettings(): Promise<void>
   saveAiSettings(): Promise<void>
   saveAiFeatures(): Promise<void>
   retryNativeDirectoryMonitor(): Promise<void>

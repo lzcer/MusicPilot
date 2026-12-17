@@ -13,7 +13,7 @@ from langchain.agents import create_agent
 from langchain.agents.structured_output import ToolStrategy
 from langchain_openai import ChatOpenAI
 from opencc import OpenCC  # type: ignore[import-untyped]
-from pydantic import BaseModel, Field, SecretStr, SkipValidation, ValidationError
+from pydantic import BaseModel, Field, SkipValidation, ValidationError
 
 from musicpilot.adapters.ai_model import AiRequestQueue, chat_model, invoke
 from musicpilot.adapters.metadata.album_tracks import AlbumSource
@@ -22,6 +22,7 @@ from musicpilot.core.metadata import normalize_title, simplify_title
 from musicpilot.core.scrape_evidence import PerformerResolver, TrackEvidence, read_track_evidence
 from musicpilot.core.scrape_progress import report_scrape_stage
 from musicpilot.core.scrape_review import (
+    AiRuntimeSettings,
     ScrapeReview,
     TagField,
     TorrentReviewFile,
@@ -150,9 +151,7 @@ class ScrapeAgent:
     def __init__(
         self,
         *,
-        model: str,
-        base_url: str,
-        api_key: str,
+        settings: AiRuntimeSettings,
         request_queue: AiRequestQueue,
         lookup: Callable[[str, str, str], Awaitable[list[TrackMetadata]]],
         lookup_release: Callable[[str], Awaitable[tuple[TrackMetadata, ...]]] | None = None,
@@ -162,9 +161,7 @@ class ScrapeAgent:
         | None = None,
         resolve_artist: PerformerResolver | None = None,
     ) -> None:
-        self.model = model
-        self.base_url = base_url
-        self.api_key = SecretStr(api_key)
+        self.settings = settings
         self.request_queue = request_queue
         self.lookup = lookup
         self.lookup_release = lookup_release
@@ -174,7 +171,7 @@ class ScrapeAgent:
 
     @cached_property
     def _chat(self) -> ChatOpenAI:
-        return chat_model(self.model, self.base_url, self.api_key)
+        return chat_model(self.settings)
 
     @cached_property
     def _batch_assessor(self) -> Any:
